@@ -22,6 +22,64 @@
         max-width: 100vw;
         user-select: none;
     }
+    #calc #mode-table {
+        cursor: pointer;
+    }
+
+    #console {
+        --amber: #ffb000;
+        --amber-dim: #a86f00;
+        position: fixed;
+        display: flex;
+        flex-direction: column;
+        box-sizing: border-box;
+        background: #262626;
+        border: 2px solid var(--amber-dim);
+        color: var(--amber);
+        font-family: "Courier New", Courier, "Lucida Console", monospace;
+        font-size: 14px;
+        line-height: 1.35;
+        text-shadow: 0 0 4px rgba(255, 176, 0, 0.55);
+    }
+    #console.hidden {
+        display: none;
+    }
+    #console-title {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 2px 8px;
+        background: var(--amber-dim);
+        color: #262626;
+        text-shadow: none;
+        font-weight: bold;
+        letter-spacing: 2px;
+    }
+    #console-close {
+        font: inherit;
+        color: inherit;
+        background: none;
+        border: 0;
+        padding: 0 2px;
+        cursor: pointer;
+    }
+    #console-close:hover {
+        background: #262626;
+        color: var(--amber);
+    }
+    #console-out {
+        flex: 1;
+        overflow-y: auto;
+        padding: 6px 10px;
+        white-space: pre-wrap;
+        overflow-wrap: break-word;
+        background-image: repeating-linear-gradient(
+            to bottom, rgba(0, 0, 0, 0.18) 0 1px, transparent 1px 3px);
+        scrollbar-color: var(--amber-dim) #262626;
+    }
+    #console-out div + div {
+        margin-top: 1.35em;
+    }
 </style>
 </head>
 <body>
@@ -3447,5 +3505,69 @@
      id="path1094" />
 </svg>
 </div>
+<div id="console" class="hidden">
+    <div id="console-title"><span>CONSOLE</span><button id="console-close" title="Close console">[X]</button></div>
+    <div id="console-out"></div>
+</div>
+<script id="calc-js">
+"use strict";
+
+// Debug console to the right of the calculator. Hidden until the MODE table
+// is clicked or something is printed.
+
+const CONSOLE_MAX_LINES = 500;
+const consoleEl = document.getElementById("console");
+const consoleOut = document.getElementById("console-out");
+let consoleOpen = false;
+
+function consolePrint(text = "") {
+    consoleShow();
+    consoleAppend(text);
+}
+
+function consoleAppend(text) {
+    const line = document.createElement("div");
+    line.textContent = String(text);
+    consoleOut.appendChild(line);
+    while (consoleOut.childElementCount > CONSOLE_MAX_LINES) {
+        consoleOut.firstElementChild.remove();
+    }
+    consoleOut.scrollTop = consoleOut.scrollHeight;
+}
+
+function consoleClear() {
+    consoleOut.replaceChildren();
+}
+
+function consoleShow() {
+    if (consoleOpen) {
+        return;
+    }
+    consoleOpen = true;
+    consoleEl.classList.remove("hidden");
+    layoutConsole();
+}
+
+function consoleHide() {
+    consoleOpen = false;
+    consoleEl.classList.add("hidden");
+}
+
+// Fill the middle two thirds of the space right of the calculator.
+function layoutConsole() {
+    const calc = document.querySelector("#calc svg").getBoundingClientRect();
+    const space = Math.max(0, window.innerWidth - calc.right);
+    consoleEl.style.left = `${calc.right + space / 6}px`;
+    consoleEl.style.width = `${(space * 2) / 3}px`;
+    consoleEl.style.top = `${calc.top}px`;
+    consoleEl.style.height = `${calc.height}px`;
+}
+
+document.getElementById("console-close").addEventListener("click", consoleHide);
+document.getElementById("mode-table").addEventListener("click", consoleShow);
+window.addEventListener("resize", layoutConsole);
+consoleHide(); // the CSS hides it too, so it never flashes up
+layoutConsole();
+</script>
 </body>
 </html>
