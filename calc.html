@@ -22,6 +22,7 @@
         max-width: 100vw;
         user-select: none;
     }
+    #calc .key,
     #calc #mode-table {
         cursor: pointer;
     }
@@ -3568,6 +3569,15 @@ document.getElementById("mode-table").addEventListener("click", consoleShow);
 window.addEventListener("resize", layoutConsole);
 consoleHide(); // the CSS hides it too, so it never flashes up
 layoutConsole();
+
+// Key wiring. Must load last.
+
+document.querySelectorAll("#calc .key").forEach((el) => {
+    const name = el.id.replace(/^key-/, "");
+    el.addEventListener("click", () => {
+        consolePrint(`Key ${name} pressed.`);
+    });
+});
 </script>
 </body>
 </html>
