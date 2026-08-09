@@ -3570,7 +3570,15 @@ window.addEventListener("resize", layoutConsole);
 consoleHide(); // the CSS hides it too, so it never flashes up
 layoutConsole();
 
-// LCD driver. The segments are elements of the inline SVG.
+// LCD driver. The icons and segments are elements of the inline SVG.
+
+function setLcdIcon(name, on) {
+    const el = document.getElementById(`lcd-icon-${name}`);
+    if (!el) {
+        throw new Error(`No LCD icon "${name}"`);
+    }
+    el.setAttribute("visibility", on ? "visible" : "hidden");
+}
 
 // Main digits are seg-m0..seg-m11 from the left, the exponent seg-e0 and
 // seg-e1, each with segments -a to -g. Main digits also have -dp and -sep
@@ -3700,17 +3708,91 @@ function showFieldPlain(field, text) {
     }
 }
 
+// Calculator state, power-on and rendering.
+
+const DEFAULT_STATE = Object.freeze({ shift: false, mode: false });
+
+const state = { ...DEFAULT_STATE };
+
+function powerOn() {
+    Object.assign(state, DEFAULT_STATE);
+    render();
+}
+
+// render() draws the whole LCD from state. It runs after every key and at
+// power-on; nothing else draws.
+
+function render() {
+    setLcdIcon("S", state.shift);
+    setLcdIcon("M", state.mode);
+    renderDigits();
+}
+
+function renderDigits() {
+    showField("m", "0.");
+    showField("e", "");
+}
+
+// Key actions and the key dispatch table.
+
+// SHIFT and MODE are cleared by the key wiring after any other key.
+function setShift(on) {
+    state.shift = on;
+}
+function toggleShift() {
+    setShift(!state.shift);
+}
+
+function setModePending(on) {
+    state.mode = on;
+}
+function toggleMode() {
+    setModePending(!state.mode);
+}
+
+// Key dispatch. The SVG id of each key is "key-<name>". KEY_HANDLERS has
+// the action of each key and SHIFT_HANDLERS its action after SHIFT; a key
+// missing from SHIFT_HANDLERS does nothing after SHIFT.
+
+const KEY_HANDLERS = { "shift": toggleShift, "mode": toggleMode };
+
+const SHIFT_HANDLERS = { "shift": toggleShift, "mode": toggleMode };
+
+function pressKey(name) {
+    const action = state.shift ? SHIFT_HANDLERS[name] : KEY_HANDLERS[name];
+    if (action) {
+        action();
+    }
+}
+
 // Key wiring and power-on. Must load last.
+
+// Any other key clears the prefixes after its action has read them. A prefix
+// key leaves the others alone.
+const PREFIX_KEYS = new Set(["shift", "mode"]);
+
+function isPrefixKey(name) {
+    return PREFIX_KEYS.has(name);
+}
+
+function onKeyClick(name) {
+    pressKey(name);
+    if (!isPrefixKey(name)) {
+        setShift(false);
+        setModePending(false);
+    }
+    render();
+}
 
 document.querySelectorAll("#calc .key").forEach((el) => {
     const name = el.id.replace(/^key-/, "");
     el.addEventListener("click", () => {
         consolePrint(`Key ${name} pressed.`);
+        onKeyClick(name);
     });
 });
 
-showField("m", "0.");
-showField("e", "");
+powerOn();
 </script>
 </body>
 </html>
