@@ -3570,7 +3570,137 @@ window.addEventListener("resize", layoutConsole);
 consoleHide(); // the CSS hides it too, so it never flashes up
 layoutConsole();
 
-// Key wiring. Must load last.
+// LCD driver. The segments are elements of the inline SVG.
+
+// Main digits are seg-m0..seg-m11 from the left, the exponent seg-e0 and
+// seg-e1, each with segments -a to -g. Main digits also have -dp and -sep
+// (the three-digit separator). The minus signs are seg-m-neg and seg-e-neg.
+//
+//      a   sep
+//    f   b
+//      g
+//    e   c
+//      d   dp
+
+const LCD_DIGITS = { m: 12, e: 2 };
+const SEG_ON_COLOUR = "#1f241c";
+const SEG_GHOST = false; // true shows unlit segments faintly
+
+const SEGMENT_FONT = {
+    "0": "abcdef",
+    "1": "bc",
+    "2": "abdeg",
+    "3": "abcdg",
+    "4": "bcfg",
+    "5": "acdfg",
+    "6": "acdefg",
+    "7": "abc",
+    "8": "abcdefg",
+    "9": "abcdfg",
+    " ": "",
+    "-": "g",
+    "A": "abcefg",
+    "B": "cdefg",
+    "C": "adef",
+    "D": "bcdeg",
+    "E": "adefg",
+    "F": "aefg",
+    "H": "bcefg",
+    "L": "def",
+    "N": "ceg",
+    "O": "cdeg",
+    "P": "abefg",
+    "R": "eg",
+    "T": "defg",
+    "U": "bcdef",
+    "Y": "bcdfg",
+    "^": "abfg", // raised o: binary block marker
+    "[": "adef", // for the stack error "-[ -"
+    "_": "cd", // fraction mark
+};
+
+function setSegment(id, on) {
+    const el = document.getElementById(id);
+    if (!el) {
+        return;
+    }
+    el.setAttribute("fill", SEG_ON_COLOUR);
+    if (on) {
+        el.setAttribute("visibility", "visible");
+        el.setAttribute("fill-opacity", "1");
+    } else if (SEG_GHOST) {
+        el.setAttribute("visibility", "visible");
+        el.setAttribute("fill-opacity", "0.07");
+    } else {
+        el.setAttribute("visibility", "hidden");
+    }
+}
+
+function setDigit(field, pos, ch, dot = false, sep = false) {
+    const lit = SEGMENT_FONT[ch] ?? SEGMENT_FONT[String(ch).toUpperCase()];
+    if (lit === undefined) {
+        throw new Error(`No LCD glyph for "${ch}"`);
+    }
+    for (const s of "abcdefg") {
+        setSegment(`seg-${field}${pos}-${s}`, lit.includes(s));
+    }
+    if (field === "m") {
+        setSegment(`seg-m${pos}-dp`, dot);
+        setSegment(`seg-m${pos}-sep`, sep);
+    }
+}
+
+// Right-aligns text in field "m" or "e". A "." lights the decimal point of
+// the character before it. A leading "-" uses the cell left of the number,
+// or the far-left minus when all 12 cells are full.
+function showField(field, text) {
+    let s = String(text);
+    const neg = s.startsWith("-");
+    if (neg) {
+        s = s.slice(1);
+    }
+    const cells = [];
+    for (const ch of s) {
+        if (ch === "." && field === "m") {
+            if (cells.length === 0) {
+                cells.push({ ch: "0", dot: true });
+            } else {
+                cells[cells.length - 1].dot = true;
+            }
+        } else {
+            cells.push({ ch, dot: false });
+        }
+    }
+    const n = LCD_DIGITS[field];
+    if (cells.length > n) {
+        throw new Error(`"${text}" does not fit in ${n} digits`);
+    }
+    let useNegSign = neg;
+    if (neg && field === "m" && cells.length < n) {
+        cells.unshift({ ch: "-", dot: false });
+        useNegSign = false;
+    }
+    setSegment(`seg-${field}-neg`, useNegSign);
+    for (let pos = 0; pos < n; pos++) {
+        const cell = cells[pos - (n - cells.length)] || { ch: " ", dot: false };
+        setDigit(field, pos, cell.ch, cell.dot, Boolean(cell.sep));
+    }
+}
+
+// Like showField, but one character per cell with no sign or "." handling.
+function showFieldPlain(field, text) {
+    const n = LCD_DIGITS[field];
+    if (text.length > n) {
+        throw new Error(`"${text}" does not fit in ${n} digits`);
+    }
+    setSegment(`seg-${field}-neg`, false);
+    const padded = text.padStart(n, " ");
+    for (let pos = 0; pos < n; pos++) {
+        setDigit(field, pos, padded[pos], false);
+    }
+}
+
+// Key wiring and power-on. Must load last.
 
 document.querySelectorAll("#calc .key").forEach((el) => {
     const name = el.id.replace(/^key-/, "");
@@ -3578,6 +3708,9 @@ document.querySelectorAll("#calc .key").forEach((el) => {
         consolePrint(`Key ${name} pressed.`);
     });
 });
+
+showField("m", "0.");
+showField("e", "");
 </script>
 </body>
 </html>
