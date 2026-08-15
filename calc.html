@@ -3708,29 +3708,53 @@ function showFieldPlain(field, text) {
     }
 }
 
-// Calculator state, power-on and rendering.
+// Calculator data, power-on and rendering.
+
+const ANGLE_UNITS = ["D", "R", "G"];
+
+// settings are kept until power-off; state is everything else.
+
+const DEFAULT_SETTINGS = Object.freeze({ calcMode: "COMP", angleUnit: "D" });
+
+const settings = { ...DEFAULT_SETTINGS };
+
+function isBaseN() {
+    return settings.calcMode === "BASEN";
+}
 
 const DEFAULT_STATE = Object.freeze({ shift: false, mode: false });
 
 const state = { ...DEFAULT_STATE };
 
 function powerOn() {
+    Object.assign(settings, DEFAULT_SETTINGS);
     Object.assign(state, DEFAULT_STATE);
     render();
 }
 
-// render() draws the whole LCD from state. It runs after every key and at
-// power-on; nothing else draws.
+// render() draws the whole LCD from settings and state. It runs
+// after every key and at power-on; nothing else draws.
 
 function render() {
     setLcdIcon("S", state.shift);
     setLcdIcon("M", state.mode);
+    setLcdIcon("BASEN", isBaseN());
+    setLcdIcon("LR", settings.calcMode === "LR");
+    setLcdIcon("SD", settings.calcMode === "SD");
+    ANGLE_UNITS.forEach((u) => setLcdIcon(u, u === settings.angleUnit));
     renderDigits();
 }
 
 function renderDigits() {
     showField("m", "0.");
     showField("e", "");
+}
+
+function setAngleUnit(unit) {
+    if (!ANGLE_UNITS.includes(unit)) {
+        throw new Error(`Bad angle unit: ${unit}`);
+    }
+    settings.angleUnit = unit;
 }
 
 // Key actions and the key dispatch table.
@@ -3750,11 +3774,60 @@ function toggleMode() {
     setModePending(!state.mode);
 }
 
+// MODE + digit.
+const MODE_COMMANDS = {
+    0: () => {
+        settings.calcMode = "COMP";
+    },
+    1: () => {
+        settings.calcMode = "BASEN";
+    },
+    2: () => {
+        settings.calcMode = "LR";
+    },
+    3: () => {
+        settings.calcMode = "SD";
+    },
+    4: () => setAngleUnit("D"),
+    5: () => setAngleUnit("R"),
+    6: () => setAngleUnit("G"),
+};
+
+function runModeCommand(d) {
+    setModePending(false);
+    if (!MODE_COMMANDS[d]) {
+        consolePrint(`MODE ${d} is not implemented yet.`);
+        return;
+    }
+    MODE_COMMANDS[d]();
+}
+
 // Key dispatch. The SVG id of each key is "key-<name>". KEY_HANDLERS has
 // the action of each key and SHIFT_HANDLERS its action after SHIFT; a key
 // missing from SHIFT_HANDLERS does nothing after SHIFT.
 
-const KEY_HANDLERS = { "shift": toggleShift, "mode": toggleMode };
+function digitKey(d) {
+    return () => {
+        if (state.mode) {
+            runModeCommand(d);
+        }
+    };
+}
+
+const KEY_HANDLERS = {
+    "shift": toggleShift,
+    "mode": toggleMode,
+    "0": digitKey(0),
+    "1": digitKey(1),
+    "2": digitKey(2),
+    "3": digitKey(3),
+    "4": digitKey(4),
+    "5": digitKey(5),
+    "6": digitKey(6),
+    "7": digitKey(7),
+    "8": digitKey(8),
+    "9": digitKey(9),
+};
 
 const SHIFT_HANDLERS = { "shift": toggleShift, "mode": toggleMode };
 
@@ -3788,7 +3861,9 @@ document.querySelectorAll("#calc .key").forEach((el) => {
     const name = el.id.replace(/^key-/, "");
     el.addEventListener("click", () => {
         consolePrint(`Key ${name} pressed.`);
-        onKeyClick(name);
+        if (KEY_HANDLERS[name]) {
+            onKeyClick(name);
+        }
     });
 });
 
