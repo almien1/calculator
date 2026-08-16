@@ -3708,13 +3708,132 @@ function showFieldPlain(field, text) {
     }
 }
 
-// Calculator data, power-on and rendering.
+// Decimal numbers. A value is { neg, digits, exp }: +/-d.ddd... * 10^exp,
+// where digits holds the significant digits with no leading or trailing
+// zeros. Zero is { neg: false, digits: "0", exp: 0 }. The LCD rounds to 12
+// digits.
+
+const DISPLAY_DIGITS = LCD_DIGITS.m;
+const MAX_EXP = 99;
+
+const ZERO = Object.freeze({ neg: false, digits: "0", exp: 0 });
+
+function decIsZero(d) {
+    return d.digits === "0";
+}
+
+// coef * 10^scale as a value.
+function decFromBig(coef, scale) {
+    const neg = coef < 0n;
+    if (neg) {
+        coef = -coef;
+    }
+    if (coef === 0n) {
+        return ZERO;
+    }
+    const digits = coef.toString().replace(/0+$/, "");
+    const exp = scale + coef.toString().length - 1;
+    return Object.freeze({ neg, digits, exp });
+}
+
+function decToBig(d) {
+    const coef = BigInt(d.digits);
+    return [d.neg ? -coef : coef, d.exp - (d.digits.length - 1)];
+}
+
+// Typed text such as "0.05" or "123.", times 10^exp10.
+function decFromText(neg, text, exp10 = 0) {
+    const [ip, fp = ""] = text.split(".");
+    const coef = BigInt(ip + fp || "0");
+    return decFromBig(neg ? -coef : coef, exp10 - fp.length);
+}
+
+function decNeg(d) {
+    return decIsZero(d) ? d : Object.freeze({ ...d, neg: !d.neg });
+}
+
+function decAdd(a, b) {
+    let [ca, sa] = decToBig(a);
+    let [cb, sb] = decToBig(b);
+    const s = Math.min(sa, sb);
+    ca *= 10n ** BigInt(sa - s);
+    cb *= 10n ** BigInt(sb - s);
+    return decFromBig(ca + cb, s);
+}
+
+function decSub(a, b) {
+    return decAdd(a, decNeg(b));
+}
+
+// The 12 shown digits of a non-zero value, rounded half up, without
+// trailing zeros, and the exponent after any carry.
+function displayDigits(d) {
+    let digits = d.digits;
+    let exp = d.exp;
+    if (digits.length > DISPLAY_DIGITS) {
+        let r = BigInt(digits.slice(0, DISPLAY_DIGITS));
+        if (digits[DISPLAY_DIGITS] >= "5") {
+            r += 1n;
+        }
+        let s = r.toString();
+        if (s.length > DISPLAY_DIGITS) {
+            // 9.99...95 -> 10
+            if (exp + 1 > MAX_EXP) {
+                // don't round up past 9.99...E99
+                s = digits.slice(0, DISPLAY_DIGITS);
+            } else {
+                exp += 1;
+                s = s.slice(0, DISPLAY_DIGITS);
+            }
+        }
+        digits = s;
+    }
+    return { digits: digits.replace(/0+$/, "") || "0", exp };
+}
+
+// Two digits with an optional minus: "03", "-05", "00".
+function expText(e) {
+    return `${e < 0 ? "-" : ""}${String(Math.abs(e)).padStart(2, "0")}`;
+}
+
+// { main, exp } for showField, exp null when not shown. Rounds to 12
+// digits. Exponent form from 1E12 up, and below 0.01. A leading "0." takes
+// a cell.
+// Real unit: digits that don't fit are cut, not rounded, so 2 / 3 shows
+// 0.66666666666.
+function formatValue(d) {
+    if (decIsZero(d)) {
+        return { main: "0.", exp: null };
+    }
+    const { digits, exp } = displayDigits(d);
+    const sign = d.neg ? "-" : "";
+
+    if (exp >= DISPLAY_DIGITS || exp < -2) {
+        const main = `${digits[0]}.${digits.slice(1)}`;
+        return { main: sign + main, exp: expText(exp) };
+    }
+    if (exp >= 0) {
+        const ip = digits.slice(0, exp + 1).padEnd(exp + 1, "0");
+        return { main: `${sign}${ip}.${digits.slice(exp + 1)}`, exp: null };
+    }
+    const zeros = -exp - 1; // zeros after "0."
+    const room = DISPLAY_DIGITS - 1 - zeros;
+    const fp = "0".repeat(zeros) + digits.slice(0, room).replace(/0+$/, "");
+    return { main: `${sign}0.${fp}`, exp: null };
+}
+
+// Calculator data, power-on, AC and rendering.
 
 const ANGLE_UNITS = ["D", "R", "G"];
 
-// settings are kept until power-off; state is everything else.
+// The data is split by what AC does to it. settings survive AC; state is
+// everything else, and AC resets it to DEFAULT_STATE.
 
-const DEFAULT_SETTINGS = Object.freeze({ calcMode: "COMP", angleUnit: "D" });
+const DEFAULT_SETTINGS = Object.freeze({
+    calcMode: "COMP",
+    // Real unit: only power-on resets the angle unit, not AC.
+    angleUnit: "D",
+});
 
 const settings = { ...DEFAULT_SETTINGS };
 
@@ -3722,13 +3841,31 @@ function isBaseN() {
     return settings.calcMode === "BASEN";
 }
 
-const DEFAULT_STATE = Object.freeze({ shift: false, mode: false });
+// Add new fields here, so that AC resets them too, unless they belong in
+// settings.
+const DEFAULT_STATE = Object.freeze({
+    shift: false,
+    mode: false,
+
+    // The X register. value is the finished number shown, input the number
+    // being typed, if any (see NEW_INPUT).
+    value: ZERO,
+    input: null,
+
+    stack: Object.freeze([]), // see frame
+    // An operator was just pressed and the display shows its left operand.
+    awaitingOperand: false,
+});
 
 const state = { ...DEFAULT_STATE };
 
+function resetAll() {
+    Object.assign(state, DEFAULT_STATE);
+}
+
 function powerOn() {
     Object.assign(settings, DEFAULT_SETTINGS);
-    Object.assign(state, DEFAULT_STATE);
+    resetAll();
     render();
 }
 
@@ -3746,8 +3883,26 @@ function render() {
 }
 
 function renderDigits() {
-    showField("m", "0.");
-    showField("e", "");
+    const { main, exp } = state.input ? inputText(state.input) : valueText(state.value);
+    showField("m", main);
+    showField("e", exp);
+}
+
+// { main, exp } for a finished value, exp "" when not shown.
+function valueText(v) {
+    const f = formatValue(v);
+    return { main: f.main, exp: f.exp ?? "" };
+}
+
+// Typed or finished.
+function currentValue() {
+    return state.input ? inputValue(state.input) : state.value;
+}
+
+function showValue(v) {
+    state.value = v;
+    state.input = null;
+    state.awaitingOperand = false;
 }
 
 function setAngleUnit(unit) {
@@ -3755,6 +3910,125 @@ function setAngleUnit(unit) {
         throw new Error(`Bad angle unit: ${unit}`);
     }
     settings.angleUnit = unit;
+}
+
+// Number entry: the number being typed.
+
+const MAX_ENTRY_DIGITS = DISPLAY_DIGITS;
+
+// state.input is null or { mant, neg }, frozen and replaced on every key.
+// mant is the typed digits, with no sign and at most one "." ("12.5").
+
+const NEW_INPUT = Object.freeze({ mant: "0", neg: false });
+
+function setInput(changes) {
+    state.input = Object.freeze({ ...state.input, ...changes });
+}
+
+function inputValue(inp) {
+    return decFromText(inp.neg, inp.mant);
+}
+
+// { main, exp } for the input. Whole numbers get a trailing ".".
+function inputText(inp) {
+    const main =
+        (inp.neg ? "-" : "") +
+        (inp.mant.includes(".") ? inp.mant : `${inp.mant}.`);
+    return { main, exp: "" };
+}
+
+function inputCells(inp) {
+    return inp.mant.replace(".", "").length;
+}
+
+function startNewNumber() {
+    if (state.input) {
+        return;
+    }
+    state.input = NEW_INPUT;
+    state.awaitingOperand = false;
+}
+
+function entryAddDigit(d) {
+    startNewNumber();
+    const m = state.input.mant;
+    if (m === "0") {
+        if (d !== 0) {
+            setInput({ mant: String(d) });
+        }
+    } else if (inputCells(state.input) < MAX_ENTRY_DIGITS) {
+        setInput({ mant: m + String(d) });
+    }
+}
+
+function entryAddDot() {
+    startNewNumber();
+    if (!state.input.mant.includes(".")) {
+        setInput({ mant: `${state.input.mant}.` });
+    }
+}
+
+function entryBackspace() {
+    const inp = state.input;
+    if (!inp) {
+        return; // finished values can't be edited
+    }
+    const mant = inp.mant.slice(0, -1) || "0";
+    setInput({ mant });
+}
+
+// Expression stack: + and - and =. The displayed number is not on the
+// stack.
+//
+// state.stack holds frozen frames { value, op }, oldest first: the left
+// operand and the operation waiting for its right operand.
+
+const OPERATORS = { "+": { fn: decAdd }, "-": { fn: decSub } };
+
+function frame(value, op) {
+    return Object.freeze({ value, op });
+}
+
+function applyOp(a, op, b) {
+    return OPERATORS[op].fn(a, b);
+}
+
+// Works out everything pending, with x as the right operand.
+function collapse(st, x) {
+    while (st.length) {
+        const top = st.pop();
+        x = applyOp(top.value, top.op, x);
+    }
+    return x;
+}
+
+// A second operator straight after the first replaces it.
+function pressOperator(op) {
+    const st = [...state.stack];
+    const top = st[st.length - 1];
+    let x = currentValue();
+    if (state.awaitingOperand && top) {
+        st.pop();
+        x = top.value;
+    }
+    x = collapse(st, x);
+    st.push(frame(x, op));
+    state.stack = st;
+    showValue(x);
+    state.awaitingOperand = true;
+}
+
+function pressEquals() {
+    const st = [...state.stack];
+    let x = currentValue();
+    const last = st[st.length - 1];
+    // "5 + =" shows 5
+    if (state.awaitingOperand && last) {
+        st.pop();
+        x = last.value;
+    }
+    state.stack = [];
+    showValue(collapse(st, x));
 }
 
 // Key actions and the key dispatch table.
@@ -3810,6 +4084,8 @@ function digitKey(d) {
     return () => {
         if (state.mode) {
             runModeCommand(d);
+        } else {
+            entryAddDigit(d);
         }
     };
 }
@@ -3817,6 +4093,7 @@ function digitKey(d) {
 const KEY_HANDLERS = {
     "shift": toggleShift,
     "mode": toggleMode,
+    "arrow": entryBackspace,
     "0": digitKey(0),
     "1": digitKey(1),
     "2": digitKey(2),
@@ -3827,9 +4104,15 @@ const KEY_HANDLERS = {
     "7": digitKey(7),
     "8": digitKey(8),
     "9": digitKey(9),
+    "dot": entryAddDot,
+    "ac": resetAll,
+    "add": () => pressOperator("+"),
+    "sub": () => pressOperator("-"),
+    "eq": pressEquals,
 };
 
-const SHIFT_HANDLERS = { "shift": toggleShift, "mode": toggleMode };
+// Keys without a yellow label ignore SHIFT, as on the real unit.
+const SHIFT_HANDLERS = { "shift": toggleShift, "mode": toggleMode, "arrow": entryBackspace };
 
 function pressKey(name) {
     const action = state.shift ? SHIFT_HANDLERS[name] : KEY_HANDLERS[name];
@@ -3860,10 +4143,11 @@ function onKeyClick(name) {
 document.querySelectorAll("#calc .key").forEach((el) => {
     const name = el.id.replace(/^key-/, "");
     el.addEventListener("click", () => {
-        consolePrint(`Key ${name} pressed.`);
-        if (KEY_HANDLERS[name]) {
-            onKeyClick(name);
+        if (!KEY_HANDLERS[name]) {
+            consolePrint(`Key ${name} is not implemented yet.`);
+            return;
         }
+        onKeyClick(name);
     });
 });
 
