@@ -3718,11 +3718,23 @@ const MAX_EXP = 99;
 
 const ZERO = Object.freeze({ neg: false, digits: "0", exp: 0 });
 
+// The LCD shows ERRORS[kind] until a release key is pressed.
+class CalcError extends Error {
+    constructor(kind = "E") {
+        super(kind);
+        this.kind = kind;
+    }
+}
+
+// Overflow, divide by zero or a domain error: "-E-" until AC.
+class CalcOverflow extends CalcError {}
+
 function decIsZero(d) {
     return d.digits === "0";
 }
 
-// coef * 10^scale as a value.
+// coef * 10^scale as a value. Below 1E-99 gives 0, 1E100 and over throws
+// CalcOverflow.
 function decFromBig(coef, scale) {
     const neg = coef < 0n;
     if (neg) {
@@ -3733,6 +3745,12 @@ function decFromBig(coef, scale) {
     }
     const digits = coef.toString().replace(/0+$/, "");
     const exp = scale + coef.toString().length - 1;
+    if (exp > MAX_EXP) {
+        throw new CalcOverflow();
+    }
+    if (exp < -MAX_EXP) {
+        return ZERO;
+    }
     return Object.freeze({ neg, digits, exp });
 }
 
@@ -3752,6 +3770,14 @@ function decNeg(d) {
     return decIsZero(d) ? d : Object.freeze({ ...d, neg: !d.neg });
 }
 
+function decTimesPowerOf10(d, n) {
+    if (decIsZero(d)) {
+        return d;
+    }
+    const [c, s] = decToBig(d);
+    return decFromBig(c, s + n);
+}
+
 function decAdd(a, b) {
     let [ca, sa] = decToBig(a);
     let [cb, sb] = decToBig(b);
@@ -3764,6 +3790,8 @@ function decAdd(a, b) {
 function decSub(a, b) {
     return decAdd(a, decNeg(b));
 }
+
+const PI = decFromText(false, "3.1415926535898");
 
 // The 12 shown digits of a non-zero value, rounded half up, without
 // trailing zeros, and the exponent after any carry.
@@ -3855,6 +3883,7 @@ const DEFAULT_STATE = Object.freeze({
     stack: Object.freeze([]), // see frame
     // An operator was just pressed and the display shows its left operand.
     awaitingOperand: false,
+    error: null, // a key of ERRORS
 });
 
 const state = { ...DEFAULT_STATE };
@@ -3872,6 +3901,10 @@ function powerOn() {
 // render() draws the whole LCD from settings and state. It runs
 // after every key and at power-on; nothing else draws.
 
+// The error text and the keys that release it. The first "-" is a plain
+// cell, not the minus sign.
+const ERRORS = { E: { text: "-E-", release: ["ac"] } };
+
 function render() {
     setLcdIcon("S", state.shift);
     setLcdIcon("M", state.mode);
@@ -3883,6 +3916,11 @@ function render() {
 }
 
 function renderDigits() {
+    if (state.error) {
+        showFieldPlain("m", ERRORS[state.error].text);
+        showFieldPlain("e", "");
+        return;
+    }
     const { main, exp } = state.input ? inputText(state.input) : valueText(state.value);
     showField("m", main);
     showField("e", exp);
@@ -3894,7 +3932,7 @@ function valueText(v) {
     return { main: f.main, exp: f.exp ?? "" };
 }
 
-// Typed or finished.
+// Typed or finished, including an exponent being typed.
 function currentValue() {
     return state.input ? inputValue(state.input) : state.value;
 }
@@ -3916,25 +3954,30 @@ function setAngleUnit(unit) {
 
 const MAX_ENTRY_DIGITS = DISPLAY_DIGITS;
 
-// state.input is null or { mant, neg }, frozen and replaced on every key.
-// mant is the typed digits, with no sign and at most one "." ("12.5").
+// state.input is null or one of these, frozen and replaced on every key:
+//   { mant, neg, exp }  typed digits. mant has no sign and at most one "."
+//       ("12.5"). exp is null until EXP, then { digits, neg }.
+//   { base, exp }  EXP pressed on a finished value; only the
+//       exponent can be typed.
 
-const NEW_INPUT = Object.freeze({ mant: "0", neg: false });
+const NEW_INPUT = Object.freeze({ mant: "0", neg: false, exp: null });
 
 function setInput(changes) {
     state.input = Object.freeze({ ...state.input, ...changes });
 }
 
 function inputValue(inp) {
-    return decFromText(inp.neg, inp.mant);
+    const v = inp.base ?? decFromText(inp.neg, inp.mant);
+    return inp.exp ? decTimesPowerOf10(v, (inp.exp.neg ? -1 : 1) * Number(inp.exp.digits)) : v;
 }
 
-// { main, exp } for the input. Whole numbers get a trailing ".".
+// { main, exp } for a decimal input. Whole numbers get a trailing ".".
 function inputText(inp) {
-    const main =
-        (inp.neg ? "-" : "") +
-        (inp.mant.includes(".") ? inp.mant : `${inp.mant}.`);
-    return { main, exp: "" };
+    const main = inp.base
+        ? valueText(inp.base).main
+        : (inp.neg ? "-" : "") +
+          (inp.mant.includes(".") ? inp.mant : `${inp.mant}.`);
+    return { main, exp: inp.exp ? (inp.exp.neg ? "-" : "") + inp.exp.digits : "" };
 }
 
 function inputCells(inp) {
@@ -3975,6 +4018,61 @@ function entryBackspace() {
     }
     const mant = inp.mant.slice(0, -1) || "0";
     setInput({ mant });
+}
+
+// While the exponent is being typed, these keys go to it.
+
+function typeDigit(d) {
+    if (state.input?.exp) {
+        expAddDigit(d);
+    } else {
+        entryAddDigit(d);
+    }
+}
+
+function typeDot() {
+    if (state.input?.exp) {
+        return; // TODO: not decided yet
+    }
+    entryAddDot();
+}
+
+function typeBackspace() {
+    if (state.input?.exp) {
+        return; // TODO: not decided yet
+    }
+    entryBackspace();
+}
+
+// EXP starts the exponent ("00") on a non-zero number. On zero, or straight
+// after an operator, it gives pi instead. Real unit: a typed "0.0" counts
+// as non-zero here.
+function expStart() {
+    const inp = state.input;
+    if (inp?.exp) {
+        return;
+    }
+    const givesPi =
+        state.awaitingOperand ||
+        (inp ? inp.mant === "0" || inp.mant === "0." : decIsZero(state.value));
+    if (givesPi) {
+        showValue(PI);
+        return;
+    }
+    const exp = Object.freeze({ digits: "00", neg: false });
+    if (inp) {
+        setInput({ exp });
+    } else {
+        if (valueText(state.value).exp !== "") {
+            return; // already in exponent form
+        }
+        state.input = Object.freeze({ base: state.value, exp });
+    }
+}
+
+function expAddDigit(d) {
+    const e = state.input.exp;
+    setInput({ exp: Object.freeze({ ...e, digits: (e.digits + String(d)).slice(-2) }) });
 }
 
 // Expression stack: + and - and =. The displayed number is not on the
@@ -4085,7 +4183,7 @@ function digitKey(d) {
         if (state.mode) {
             runModeCommand(d);
         } else {
-            entryAddDigit(d);
+            typeDigit(d);
         }
     };
 }
@@ -4093,7 +4191,7 @@ function digitKey(d) {
 const KEY_HANDLERS = {
     "shift": toggleShift,
     "mode": toggleMode,
-    "arrow": entryBackspace,
+    "arrow": typeBackspace,
     "0": digitKey(0),
     "1": digitKey(1),
     "2": digitKey(2),
@@ -4104,7 +4202,8 @@ const KEY_HANDLERS = {
     "7": digitKey(7),
     "8": digitKey(8),
     "9": digitKey(9),
-    "dot": entryAddDot,
+    "dot": typeDot,
+    "exp": expStart,
     "ac": resetAll,
     "add": () => pressOperator("+"),
     "sub": () => pressOperator("-"),
@@ -4112,7 +4211,12 @@ const KEY_HANDLERS = {
 };
 
 // Keys without a yellow label ignore SHIFT, as on the real unit.
-const SHIFT_HANDLERS = { "shift": toggleShift, "mode": toggleMode, "arrow": entryBackspace };
+const SHIFT_HANDLERS = {
+    "shift": toggleShift,
+    "mode": toggleMode,
+    "arrow": typeBackspace,
+    "exp": expStart,
+};
 
 function pressKey(name) {
     const action = state.shift ? SHIFT_HANDLERS[name] : KEY_HANDLERS[name];
@@ -4132,7 +4236,17 @@ function isPrefixKey(name) {
 }
 
 function onKeyClick(name) {
-    pressKey(name);
+    if (state.error && !ERRORS[state.error].release.includes(name)) {
+        return;
+    }
+    try {
+        pressKey(name);
+    } catch (e) {
+        if (!(e instanceof CalcError)) {
+            throw e;
+        }
+        state.error = e.kind;
+    }
     if (!isPrefixKey(name)) {
         setShift(false);
         setModePending(false);
