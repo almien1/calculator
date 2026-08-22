@@ -3710,9 +3710,10 @@ function showFieldPlain(field, text) {
 
 // Decimal numbers. A value is { neg, digits, exp }: +/-d.ddd... * 10^exp,
 // where digits holds the significant digits with no leading or trailing
-// zeros. Zero is { neg: false, digits: "0", exp: 0 }. The LCD rounds to 12
-// digits.
+// zeros, at most 14 of them. Zero is { neg: false, digits: "0", exp: 0 }.
+// Results are cut (not rounded) to 14 digits; the LCD rounds to 12.
 
+const INTERNAL_DIGITS = 14;
 const DISPLAY_DIGITS = LCD_DIGITS.m;
 const MAX_EXP = 99;
 
@@ -3733,8 +3734,8 @@ function decIsZero(d) {
     return d.digits === "0";
 }
 
-// coef * 10^scale as a value. Below 1E-99 gives 0, 1E100 and over throws
-// CalcOverflow.
+// coef * 10^scale as a value, cut to 14 digits. Below 1E-99 gives 0, 1E100
+// and over throws CalcOverflow.
 function decFromBig(coef, scale) {
     const neg = coef < 0n;
     if (neg) {
@@ -3743,14 +3744,16 @@ function decFromBig(coef, scale) {
     if (coef === 0n) {
         return ZERO;
     }
-    const digits = coef.toString().replace(/0+$/, "");
-    const exp = scale + coef.toString().length - 1;
+    let digits = coef.toString();
+    const exp = scale + digits.length - 1;
+    digits = digits.slice(0, INTERNAL_DIGITS);
     if (exp > MAX_EXP) {
         throw new CalcOverflow();
     }
     if (exp < -MAX_EXP) {
         return ZERO;
     }
+    digits = digits.replace(/0+$/, "");
     return Object.freeze({ neg, digits, exp });
 }
 
@@ -3980,6 +3983,12 @@ function inputText(inp) {
     return { main, exp: inp.exp ? (inp.exp.neg ? "-" : "") + inp.exp.digits : "" };
 }
 
+// Typed digits that aren't zero ("0.00" is zero).
+function isTyping() {
+    const inp = state.input;
+    return inp !== null && inp.mant !== undefined && !/^[0.]*$/.test(inp.mant);
+}
+
 function inputCells(inp) {
     return inp.mant.replace(".", "").length;
 }
@@ -4011,6 +4020,18 @@ function entryAddDot() {
     }
 }
 
+function entryToggleSign() {
+    if (state.input) {
+        if (!isTyping()) {
+            return; // no "-0"
+        }
+        setInput({ neg: !state.input.neg });
+        return;
+    }
+    state.value = decNeg(state.value);
+    state.awaitingOperand = false;
+}
+
 function entryBackspace() {
     const inp = state.input;
     if (!inp) {
@@ -4018,6 +4039,9 @@ function entryBackspace() {
     }
     const mant = inp.mant.slice(0, -1) || "0";
     setInput({ mant });
+    if (!isTyping()) {
+        setInput({ neg: false }); // no "-0"
+    }
 }
 
 // While the exponent is being typed, these keys go to it.
@@ -4027,6 +4051,14 @@ function typeDigit(d) {
         expAddDigit(d);
     } else {
         entryAddDigit(d);
+    }
+}
+
+function typeSign() {
+    if (state.input?.exp) {
+        expToggleSign();
+    } else {
+        entryToggleSign();
     }
 }
 
@@ -4073,6 +4105,11 @@ function expStart() {
 function expAddDigit(d) {
     const e = state.input.exp;
     setInput({ exp: Object.freeze({ ...e, digits: (e.digits + String(d)).slice(-2) }) });
+}
+
+function expToggleSign() {
+    const e = state.input.exp;
+    setInput({ exp: Object.freeze({ ...e, neg: !e.neg }) });
 }
 
 // Expression stack: + and - and =. The displayed number is not on the
@@ -4191,6 +4228,7 @@ function digitKey(d) {
 const KEY_HANDLERS = {
     "shift": toggleShift,
     "mode": toggleMode,
+    "neg": typeSign,
     "arrow": typeBackspace,
     "0": digitKey(0),
     "1": digitKey(1),
