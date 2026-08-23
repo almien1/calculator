@@ -3857,8 +3857,8 @@ function formatValue(d) {
 
 const ANGLE_UNITS = ["D", "R", "G"];
 
-// The data is split by what AC does to it. settings survive AC; state is
-// everything else, and AC resets it to DEFAULT_STATE.
+// The data is split by what AC does to it. settings and memories survive
+// AC; state is everything else, and AC resets it to DEFAULT_STATE.
 
 const DEFAULT_SETTINGS = Object.freeze({
     calcMode: "COMP",
@@ -3872,8 +3872,12 @@ function isBaseN() {
     return settings.calcMode === "BASEN";
 }
 
+const DEFAULT_MEMORIES = Object.freeze({ M: ZERO });
+
+const memories = { ...DEFAULT_MEMORIES };
+
 // Add new fields here, so that AC resets them too, unless they belong in
-// settings.
+// settings or memories.
 const DEFAULT_STATE = Object.freeze({
     shift: false,
     mode: false,
@@ -3891,17 +3895,22 @@ const DEFAULT_STATE = Object.freeze({
 
 const state = { ...DEFAULT_STATE };
 
+function setMemory(v) {
+    memories.M = v;
+}
+
 function resetAll() {
     Object.assign(state, DEFAULT_STATE);
 }
 
 function powerOn() {
     Object.assign(settings, DEFAULT_SETTINGS);
+    Object.assign(memories, DEFAULT_MEMORIES);
     resetAll();
     render();
 }
 
-// render() draws the whole LCD from settings and state. It runs
+// render() draws the whole LCD from settings, memories and state. It runs
 // after every key and at power-on; nothing else draws.
 
 // The error text and the keys that release it. The first "-" is a plain
@@ -3911,6 +3920,7 @@ const ERRORS = { E: { text: "-E-", release: ["ac"] } };
 function render() {
     setLcdIcon("S", state.shift);
     setLcdIcon("M", state.mode);
+    setLcdIcon("MEM", !decIsZero(memories.M));
     setLcdIcon("BASEN", isBaseN());
     setLcdIcon("LR", settings.calcMode === "LR");
     setLcdIcon("SD", settings.calcMode === "SD");
@@ -4211,6 +4221,20 @@ function runModeCommand(d) {
     MODE_COMMANDS[d]();
 }
 
+// Min stores what is displayed.
+function memoryStore() {
+    setMemory(currentValue());
+}
+
+function memoryRecall() {
+    showValue(memories.M);
+}
+
+// On overflow applyOp throws and the memory is left as it was.
+function memoryAdd() {
+    setMemory(applyOp(memories.M, "+", currentValue()));
+}
+
 // Key dispatch. The SVG id of each key is "key-<name>". KEY_HANDLERS has
 // the action of each key and SHIFT_HANDLERS its action after SHIFT; a key
 // missing from SHIFT_HANDLERS does nothing after SHIFT.
@@ -4230,6 +4254,8 @@ const KEY_HANDLERS = {
     "mode": toggleMode,
     "neg": typeSign,
     "arrow": typeBackspace,
+    "min": memoryStore,
+    "mr": memoryRecall,
     "0": digitKey(0),
     "1": digitKey(1),
     "2": digitKey(2),
@@ -4246,6 +4272,7 @@ const KEY_HANDLERS = {
     "add": () => pressOperator("+"),
     "sub": () => pressOperator("-"),
     "eq": pressEquals,
+    "mplus": memoryAdd,
 };
 
 // Keys without a yellow label ignore SHIFT, as on the real unit.
@@ -4253,6 +4280,8 @@ const SHIFT_HANDLERS = {
     "shift": toggleShift,
     "mode": toggleMode,
     "arrow": typeBackspace,
+    "min": memoryStore,
+    "mr": memoryRecall,
     "exp": expStart,
 };
 
