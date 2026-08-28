@@ -3950,6 +3950,14 @@ function currentValue() {
     return state.input ? inputValue(state.input) : state.value;
 }
 
+// After Min or M+: the next digit starts a new number.
+function finishNumber() {
+    if (state.awaitingOperand) {
+        return;
+    }
+    showValue(currentValue());
+}
+
 function showValue(v) {
     state.value = v;
     state.input = null;
@@ -4163,6 +4171,7 @@ function pressOperator(op) {
     state.awaitingOperand = true;
 }
 
+// M+ comes through here too.
 function pressEquals() {
     const st = [...state.stack];
     let x = currentValue();
@@ -4221,9 +4230,11 @@ function runModeCommand(d) {
     MODE_COMMANDS[d]();
 }
 
-// Min stores what is displayed.
+// Min stores what is displayed and doesn't finish a pending sum, so 2 + 3
+// Min stores 3. M+ and M- do finish it first, like =.
 function memoryStore() {
     setMemory(currentValue());
+    finishNumber();
 }
 
 function memoryRecall() {
@@ -4232,7 +4243,13 @@ function memoryRecall() {
 
 // On overflow applyOp throws and the memory is left as it was.
 function memoryAdd() {
+    pressEquals();
     setMemory(applyOp(memories.M, "+", currentValue()));
+}
+
+function memorySubtract() {
+    pressEquals();
+    setMemory(applyOp(memories.M, "-", currentValue()));
 }
 
 // Key dispatch. The SVG id of each key is "key-<name>". KEY_HANDLERS has
@@ -4283,6 +4300,7 @@ const SHIFT_HANDLERS = {
     "min": memoryStore,
     "mr": memoryRecall,
     "exp": expStart,
+    "mplus": memorySubtract,
 };
 
 function pressKey(name) {
