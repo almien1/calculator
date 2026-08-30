@@ -3769,6 +3769,10 @@ function decFromText(neg, text, exp10 = 0) {
     return decFromBig(neg ? -coef : coef, exp10 - fp.length);
 }
 
+function decFromInt(n) {
+    return decFromBig(BigInt(n), 0);
+}
+
 function decNeg(d) {
     return decIsZero(d) ? d : Object.freeze({ ...d, neg: !d.neg });
 }
@@ -3889,6 +3893,8 @@ const ANGLE_UNITS = ["D", "R", "G"];
 
 const DEFAULT_SETTINGS = Object.freeze({
     calcMode: "COMP",
+    // "d", "b", "o" or "h"; kept when leaving BASE-N
+    base: "d",
     // Real unit: only power-on resets the angle unit, not AC.
     angleUnit: "D",
 });
@@ -3909,9 +3915,10 @@ const DEFAULT_STATE = Object.freeze({
     shift: false,
     mode: false,
 
-    // The X register. value is the finished number shown. valueText, if set,
-    // is shown instead of formatting value (RAN# keeps "0.500"). input is the
-    // number being typed, if any (see NEW_INPUT).
+    // The X register. value is the finished number shown; in BASE-N it is
+    // always a 32-bit integer. valueText, if set, is shown instead of
+    // formatting value (RAN# keeps "0.500"). input is the number being typed,
+    // if any (see NEW_INPUT).
     value: ZERO,
     valueText: null,
     input: null,
@@ -3963,6 +3970,11 @@ function renderDigits() {
         showFieldPlain("e", "");
         return;
     }
+    if (isBaseN()) {
+        showFieldPlain("m", baseNText());
+        showField("e", BASES[settings.base].letter);
+        return;
+    }
     const { main, exp } = state.input
         ? inputText(state.input)
         : valueText(state.value, state.valueText);
@@ -3993,6 +4005,10 @@ function finishNumber() {
 }
 
 function showValue(v, text = null) {
+    // Throws before changing anything if it is out of the BASE-N range.
+    if (isBaseN()) {
+        v = decFromInt(decToInt32(v));
+    }
     state.value = v;
     state.valueText = text;
     state.input = null;
@@ -4015,6 +4031,7 @@ const MAX_ENTRY_DIGITS = DISPLAY_DIGITS;
 //       ("12.5"). exp is null until EXP, then { digits, neg }.
 //   { base, baseText, exp }  EXP pressed on a finished value; only the
 //       exponent can be typed.
+//   { bits }  BASE-N digits, the unsigned 32-bit pattern (see bnAddDigit).
 
 const NEW_INPUT = Object.freeze({ mant: "0", neg: false, exp: null });
 
@@ -4023,6 +4040,9 @@ function setInput(changes) {
 }
 
 function inputValue(inp) {
+    if ("bits" in inp) {
+        return decFromInt(signed32(inp.bits));
+    }
     const v = inp.base ?? decFromText(inp.neg, inp.mant);
     return inp.exp ? decTimesPowerOf10(v, (inp.exp.neg ? -1 : 1) * Number(inp.exp.digits)) : v;
 }
@@ -4193,8 +4213,10 @@ function frame(value, op) {
     return Object.freeze({ value, op });
 }
 
+// a op b. In BASE-N every step is cut to a 32-bit integer.
 function applyOp(a, op, b) {
-    return OPERATORS[op].fn(a, b);
+    const r = OPERATORS[op].fn(a, b);
+    return isBaseN() ? decFromInt(decToInt32(r)) : r;
 }
 
 // Works out everything pending, with x as the right operand.
@@ -4236,6 +4258,112 @@ function pressEquals() {
     showValue(collapse(st, x));
 }
 
+// BASE-N mode. letter is shown in the last exponent digit, width is the
+// zero-padded display width, and max is the largest number that can be
+// typed (decimal is typed as a positive signed value).
+const BASES = {
+    d: { radix: 10, letter: "d", width: 0, max: 2 ** 31 - 1 },
+    b: { radix: 2, letter: "b", width: 8, max: 2 ** 32 - 1 }, // shows 8 bits
+    o: { radix: 8, letter: "o", width: 11, max: 2 ** 32 - 1 },
+    h: { radix: 16, letter: "H", width: 8, max: 2 ** 32 - 1 },
+};
+
+function signed32(u) {
+    return u | 0;
+}
+
+// The integer part as a signed 32-bit integer, else CalcOverflow.
+function decToInt32(v) {
+    if (decIsZero(v)) {
+        return 0;
+    }
+    const [c, s] = decToBig(v);
+    const n = s >= 0 ? c * 10n ** BigInt(s) : c / 10n ** BigInt(-s);
+    if (n < -(2n ** 31n) || n > 2n ** 31n - 1n) {
+        throw new CalcOverflow();
+    }
+    return Number(n);
+}
+
+// The displayed number as an unsigned 32-bit pattern, even in decimal.
+function bnUnsignedBits() {
+    return state.input ? state.input.bits : decToInt32(state.value) >>> 0;
+}
+
+function baseNText() {
+    const u = bnUnsignedBits();
+    if (settings.base === "d") {
+        return String(signed32(u));
+    }
+    const b = BASES[settings.base];
+    if (settings.base === "b") {
+        // TODO: only the lowest 8 bits for now
+        return u.toString(2).padStart(32, "0").slice(-8);
+    }
+    return u.toString(b.radix).toUpperCase().padStart(b.width, "0");
+}
+
+// MODE 1 keeps the integer part of the number and anything pending. The
+// base is the one last used.
+function enterBaseN() {
+    if (isBaseN()) {
+        return;
+    }
+    const n = decToInt32(currentValue());
+    settings.calcMode = "BASEN";
+    Object.assign(state, {
+        value: decFromInt(n),
+        valueText: null,
+        input: null,
+        awaitingOperand: false,
+    });
+}
+
+// MODE + any other digit keeps the number and anything pending.
+function exitBaseN() {
+    if (!isBaseN()) {
+        return;
+    }
+    const v = currentValue();
+    settings.calcMode = "COMP";
+    showValue(v);
+}
+
+// ENG / CONST and their SHIFT forms. The number is kept.
+function setBase(base) {
+    settings.base = base;
+    if (state.input) {
+        state.value = currentValue();
+        state.input = null;
+    }
+}
+
+// A digit 0-15. Ignored if not valid in the base or if it would overflow.
+function bnAddDigit(d) {
+    const b = BASES[settings.base];
+    if (d >= b.radix) {
+        return;
+    }
+    if (!state.input) {
+        state.input = Object.freeze({ bits: 0 });
+        state.awaitingOperand = false;
+    }
+    const next = state.input.bits * b.radix + d;
+    if (next > b.max) {
+        return;
+    }
+    state.input = Object.freeze({ bits: next });
+}
+
+function bnBackspace() {
+    if (!state.input) {
+        return;
+    }
+    state.input = Object.freeze({
+        bits: Math.floor(state.input.bits / BASES[settings.base].radix),
+    });
+}
+
 // Key actions and the key dispatch table.
 
 // SHIFT and MODE are cleared by the key wiring after any other key.
@@ -4258,9 +4386,7 @@ const MODE_COMMANDS = {
     0: () => {
         settings.calcMode = "COMP";
     },
-    1: () => {
-        settings.calcMode = "BASEN";
-    },
+    1: enterBaseN,
     2: () => {
         settings.calcMode = "LR";
     },
@@ -4277,6 +4403,9 @@ function runModeCommand(d) {
     if (!MODE_COMMANDS[d]) {
         consolePrint(`MODE ${d} is not implemented yet.`);
         return;
+    }
+    if (d !== 1) {
+        exitBaseN();
     }
     MODE_COMMANDS[d]();
 }
@@ -4305,23 +4434,59 @@ function memorySubtract() {
 
 // Key dispatch. The SVG id of each key is "key-<name>". KEY_HANDLERS has
 // the action of each key and SHIFT_HANDLERS its action after SHIFT; a key
-// missing from SHIFT_HANDLERS does nothing after SHIFT.
+// missing from SHIFT_HANDLERS does nothing after SHIFT. Keys with a
+// different meaning in BASE-N check isBaseN() themselves.
 
 function digitKey(d) {
     return () => {
         if (state.mode) {
             runModeCommand(d);
+        } else if (isBaseN()) {
+            bnAddDigit(d);
         } else {
             typeDigit(d);
         }
     };
 }
 
+// The hex digits A-F on the upper keypad
+function hexKey(d) {
+    return () => {
+        if (isBaseN()) {
+            bnAddDigit(d);
+        }
+    };
+}
+
+function baseKey(base) {
+    return () => {
+        if (isBaseN()) {
+            setBase(base);
+        }
+    };
+}
+
+function notInBaseN(action) {
+    return () => {
+        if (!isBaseN()) {
+            action();
+        }
+    };
+}
+
 const KEY_HANDLERS = {
     "shift": toggleShift,
+    "eng": baseKey("d"),
+    "const": baseKey("h"),
     "mode": toggleMode,
-    "neg": typeSign,
-    "arrow": typeBackspace,
+    "frac": hexKey(10),
+    "dms": hexKey(11),
+    "hyp": hexKey(12),
+    "sin": hexKey(13),
+    "cos": hexKey(14),
+    "tan": hexKey(15),
+    "neg": notInBaseN(typeSign),
+    "arrow": () => (isBaseN() ? bnBackspace() : typeBackspace()),
     "min": memoryStore,
     "mr": memoryRecall,
     "0": digitKey(0),
@@ -4334,8 +4499,8 @@ const KEY_HANDLERS = {
     "7": digitKey(7),
     "8": digitKey(8),
     "9": digitKey(9),
-    "dot": typeDot,
-    "exp": expStart,
+    "dot": notInBaseN(typeDot),
+    "exp": notInBaseN(expStart),
     "ac": resetAll,
     "add": () => pressOperator("+"),
     "sub": () => pressOperator("-"),
@@ -4346,15 +4511,21 @@ const KEY_HANDLERS = {
 // Keys without a yellow label ignore SHIFT, as on the real unit.
 const SHIFT_HANDLERS = {
     "shift": toggleShift,
+    "eng": baseKey("b"),
+    "const": baseKey("o"),
     "mode": toggleMode,
-    "arrow": typeBackspace,
+    "hyp": hexKey(12),
+    "arrow": KEY_HANDLERS.arrow,
     "min": memoryStore,
     "mr": memoryRecall,
     // RAN#
-    "dot": randomNumber,
-    "exp": expStart,
+    "dot": notInBaseN(randomNumber),
+    "exp": KEY_HANDLERS.exp,
     "mplus": memorySubtract,
 };
+for (let d = 0; d <= 9; d++) {
+    SHIFT_HANDLERS[d] = hexKey(d); // digits ignore SHIFT in BASE-N
+}
 
 function pressKey(name) {
     const action = state.shift ? SHIFT_HANDLERS[name] : KEY_HANDLERS[name];
