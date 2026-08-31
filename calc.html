@@ -3927,6 +3927,7 @@ const DEFAULT_STATE = Object.freeze({
     // An operator was just pressed and the display shows its left operand.
     awaitingOperand: false,
     error: null, // a key of ERRORS
+    binBlock: 0, // binary: the 8-bit block shown, 0 = least significant
 });
 
 const state = { ...DEFAULT_STATE };
@@ -4297,8 +4298,12 @@ function baseNText() {
     }
     const b = BASES[settings.base];
     if (settings.base === "b") {
-        // TODO: only the lowest 8 bits for now
-        return u.toString(2).padStart(32, "0").slice(-8);
+        // Four block markers, most significant on the left, then the selected
+        // 8 bits: block 0 of 1234 is "---^11010010".
+        const bits = u.toString(2).padStart(32, "0");
+        const end = 32 - 8 * state.binBlock;
+        const markers = [3, 2, 1, 0].map((blk) => (blk === state.binBlock ? "^" : "-")).join("");
+        return markers + bits.slice(end - 8, end);
     }
     return u.toString(b.radix).toUpperCase().padStart(b.width, "0");
 }
@@ -4315,6 +4320,7 @@ function enterBaseN() {
         value: decFromInt(n),
         valueText: null,
         input: null,
+        binBlock: 0,
         awaitingOperand: false,
     });
 }
@@ -4362,6 +4368,14 @@ function bnBackspace() {
     state.input = Object.freeze({
         bits: Math.floor(state.input.bits / BASES[settings.base].radix),
     });
+}
+
+// BLOCK (. in BASE-N) shows the next 8-bit block in binary, wrapping round.
+function nextBinBlock() {
+    if (settings.base !== "b") {
+        return;
+    }
+    state.binBlock = (state.binBlock + 1) % 4;
 }
 
 // Key actions and the key dispatch table.
@@ -4499,7 +4513,8 @@ const KEY_HANDLERS = {
     "7": digitKey(7),
     "8": digitKey(8),
     "9": digitKey(9),
-    "dot": notInBaseN(typeDot),
+    // BLOCK in BASE-N
+    "dot": () => (isBaseN() ? nextBinBlock() : typeDot()),
     "exp": notInBaseN(expStart),
     "ac": resetAll,
     "add": () => pressOperator("+"),
