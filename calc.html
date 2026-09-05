@@ -4551,6 +4551,10 @@ function pressKey(name) {
     const action = state.shift ? layer.s : layer.n;
     if (action) {
         action();
+    } else if (action === undefined && layer === entry) {
+        consolePrint(
+            `${state.shift ? "SHIFT " : ""}${name} is not implemented yet.`,
+        );
     }
 }
 
