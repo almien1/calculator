@@ -4446,63 +4446,70 @@ function memorySubtract() {
     setMemory(applyOp(memories.M, "-", currentValue()));
 }
 
-// Key dispatch. The SVG id of each key is "key-<name>". KEY_HANDLERS has
-// the action of each key and SHIFT_HANDLERS its action after SHIFT; a key
-// missing from SHIFT_HANDLERS does nothing after SHIFT. Keys with a
-// different meaning in BASE-N check isBaseN() themselves.
+// Key dispatch. The SVG id of each key is "key-<name>", and each entry is
+// { n, s, MODE?, BASEN? }. n and s are the actions without and with SHIFT.
+// pressKey picks a layer: MODE while MODE is pending, then the layer named
+// by settings.calcMode, else the entry itself.
+//
+// An action is a function; null or a missing action does nothing (SHIFT
+// MODE + digit, SHIFT CONST, most SHIFT keys in BASE-N ...).
+//
+// Real unit: keys without a yellow label ignore SHIFT (noShift), so SHIFT
+// Min is just Min.
+//
+// The build checks the key names in this table against the SVG, so keep
+// one top-level entry per line.
 
 function digitKey(d) {
-    return () => {
-        if (state.mode) {
-            runModeCommand(d);
-        } else if (isBaseN()) {
-            bnAddDigit(d);
-        } else {
-            typeDigit(d);
-        }
+    return {
+        n: () => typeDigit(d),
+        BASEN: noShift(() => bnAddDigit(d)),
+        MODE: { n: () => runModeCommand(d) },
     };
 }
 
-// The hex digits A-F on the upper keypad
-function hexKey(d) {
-    return () => {
-        if (isBaseN()) {
-            bnAddDigit(d);
-        }
-    };
-}
-
-function baseKey(base) {
-    return () => {
-        if (isBaseN()) {
-            setBase(base);
-        }
-    };
-}
-
-function notInBaseN(action) {
-    return () => {
-        if (!isBaseN()) {
-            action();
-        }
-    };
+function noShift(action) {
+    return { n: action, s: action };
 }
 
 const KEY_HANDLERS = {
-    "shift": toggleShift,
-    "eng": baseKey("d"),
-    "const": baseKey("h"),
-    "mode": toggleMode,
-    "frac": hexKey(10),
-    "dms": hexKey(11),
-    "hyp": hexKey(12),
-    "sin": hexKey(13),
-    "cos": hexKey(14),
-    "tan": hexKey(15),
-    "neg": notInBaseN(typeSign),
-    "arrow": () => (isBaseN() ? bnBackspace() : typeBackspace()),
-    "min": memoryStore,
-    "mr": memoryRecall,
+    // Upper keypad, row 1
+    "shift": { n: toggleShift, s: toggleShift },
+    // DEC, BIN in BASE-N
+    "eng": {
+        BASEN: { n: () => setBase("d"), s: () => setBase("b") },
+    },
+    // HEX, OCT in BASE-N
+    "const": {
+        BASEN: { n: () => setBase("h"), s: () => setBase("o") },
+    },
+    "mode": { n: toggleMode, s: toggleMode },
+
+    // Upper keypad, row 3: the hex digits A-F in BASE-N
+    "frac": {
+        BASEN: { n: () => bnAddDigit(10) },
+    },
+    "dms": {
+        BASEN: { n: () => bnAddDigit(11) },
+    },
+    "hyp": { BASEN: noShift(() => bnAddDigit(12)) },
+    "sin": {
+        BASEN: { n: () => bnAddDigit(13) },
+    },
+    "cos": {
+        BASEN: { n: () => bnAddDigit(14) },
+    },
+    "tan": {
+        BASEN: { n: () => bnAddDigit(15) },
+    },
+
+    // Upper keypad, row 4
+    "neg": { n: typeSign },
+    "arrow": { ...noShift(typeBackspace), BASEN: noShift(bnBackspace) },
+    "min": noShift(memoryStore),
+    "mr": noShift(memoryRecall),
+
+    // Lower keypad
     "0": digitKey(0),
     "1": digitKey(1),
     "2": digitKey(2),
@@ -4513,37 +4520,35 @@ const KEY_HANDLERS = {
     "7": digitKey(7),
     "8": digitKey(8),
     "9": digitKey(9),
-    // BLOCK in BASE-N
-    "dot": () => (isBaseN() ? nextBinBlock() : typeDot()),
-    "exp": notInBaseN(expStart),
-    "ac": resetAll,
-    "add": () => pressOperator("+"),
-    "sub": () => pressOperator("-"),
-    "eq": pressEquals,
-    "mplus": memoryAdd,
+    // ".", RAN#; BLOCK in BASE-N.
+    "dot": {
+        n: typeDot,
+        s: randomNumber,
+        BASEN: { n: nextBinBlock },
+        MODE: {
+            n: () => (isBaseN() ? nextBinBlock() : typeDot()),
+        },
+    },
+    "exp": { ...noShift(expStart), BASEN: noShift(null) },
+    "ac": { n: resetAll },
+    // Real unit: SHIFT + and SHIFT - do nothing in BASE-N.
+    "add": {
+        n: () => pressOperator("+"),
+        BASEN: { n: () => pressOperator("+"), s: null },
+    },
+    "sub": {
+        n: () => pressOperator("-"),
+        BASEN: { n: () => pressOperator("-"), s: null },
+    },
+    "eq": { n: pressEquals },
+    // M+, M-
+    "mplus": { n: memoryAdd, s: memorySubtract },
 };
-
-// Keys without a yellow label ignore SHIFT, as on the real unit.
-const SHIFT_HANDLERS = {
-    "shift": toggleShift,
-    "eng": baseKey("b"),
-    "const": baseKey("o"),
-    "mode": toggleMode,
-    "hyp": hexKey(12),
-    "arrow": KEY_HANDLERS.arrow,
-    "min": memoryStore,
-    "mr": memoryRecall,
-    // RAN#
-    "dot": notInBaseN(randomNumber),
-    "exp": KEY_HANDLERS.exp,
-    "mplus": memorySubtract,
-};
-for (let d = 0; d <= 9; d++) {
-    SHIFT_HANDLERS[d] = hexKey(d); // digits ignore SHIFT in BASE-N
-}
 
 function pressKey(name) {
-    const action = state.shift ? SHIFT_HANDLERS[name] : KEY_HANDLERS[name];
+    const entry = KEY_HANDLERS[name];
+    const layer = (state.mode && entry.MODE) || entry[settings.calcMode] || entry;
+    const action = state.shift ? layer.s : layer.n;
     if (action) {
         action();
     }
