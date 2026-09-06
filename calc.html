@@ -3730,6 +3730,13 @@ class CalcError extends Error {
 // Overflow, divide by zero or a domain error: "-E-" until AC.
 class CalcOverflow extends CalcError {}
 
+// Stack full: "-[ -", released by AC or C.
+class CalcStackError extends CalcError {
+    constructor() {
+        super("STACK");
+    }
+}
+
 function decIsZero(d) {
     return d.digits === "0";
 }
@@ -3796,6 +3803,23 @@ function decAdd(a, b) {
 
 function decSub(a, b) {
     return decAdd(a, decNeg(b));
+}
+
+function decMul(a, b) {
+    const [ca, sa] = decToBig(a);
+    const [cb, sb] = decToBig(b);
+    return decFromBig(ca * cb, sa + sb);
+}
+
+function decDiv(a, b) {
+    if (decIsZero(b)) {
+        throw new CalcOverflow();
+    }
+    const [ca, sa] = decToBig(a);
+    const [cb, sb] = decToBig(b);
+    // Enough extra digits that the cut quotient still has 14.
+    const k = INTERNAL_DIGITS + 2 + b.digits.length;
+    return decFromBig((ca * 10n ** BigInt(k)) / cb, sa - sb - k);
 }
 
 const PI = decFromText(false, "3.1415926535898");
@@ -3926,6 +3950,8 @@ const DEFAULT_STATE = Object.freeze({
     stack: Object.freeze([]), // see frame
     // An operator was just pressed and the display shows its left operand.
     awaitingOperand: false,
+    // "(" was just pressed: the display shows "C01".."C18".
+    parenOpened: false,
     error: null, // a key of ERRORS
     binBlock: 0, // binary: the 8-bit block shown, 0 = least significant
 });
@@ -3952,7 +3978,10 @@ function powerOn() {
 
 // The error text and the keys that release it. The first "-" is a plain
 // cell, not the minus sign.
-const ERRORS = { E: { text: "-E-", release: ["ac"] } };
+const ERRORS = {
+    E: { text: "-E-", release: ["ac"] },
+    STACK: { text: "-[ -", release: ["ac", "c"] },
+};
 
 function render() {
     setLcdIcon("S", state.shift);
@@ -3969,6 +3998,17 @@ function renderDigits() {
     if (state.error) {
         showFieldPlain("m", ERRORS[state.error].text);
         showFieldPlain("e", "");
+        return;
+    }
+    // Real unit: the zero-padded BASE-N bases don't show "C01".
+    if (state.parenOpened && !(isBaseN() && BASES[settings.base].width > 0)) {
+        const tag = `C${String(openParens()).padStart(2, "0")}`;
+        if (isBaseN()) {
+            showFieldPlain("m", tag + "0".padStart(DISPLAY_DIGITS - tag.length));
+        } else {
+            showField("m", tag + "0.".padStart(DISPLAY_DIGITS - tag.length + 1));
+        }
+        showField("e", isBaseN() ? BASES[settings.base].letter : "");
         return;
     }
     if (isBaseN()) {
@@ -4014,6 +4054,7 @@ function showValue(v, text = null) {
     state.valueText = text;
     state.input = null;
     state.awaitingOperand = false;
+    state.parenOpened = false;
 }
 
 function setAngleUnit(unit) {
@@ -4074,6 +4115,7 @@ function startNewNumber() {
     state.input = NEW_INPUT;
     state.valueText = null;
     state.awaitingOperand = false;
+    state.parenOpened = false;
 }
 
 function entryAddDigit(d) {
@@ -4195,6 +4237,16 @@ function expToggleSign() {
     setInput({ exp: Object.freeze({ ...e, neg: !e.neg }) });
 }
 
+// C clears the number on the display but keeps pending operations. On
+// "-[ -" it only releases the error, leaving everything as it was.
+function clearEntry() {
+    if (state.error) {
+        state.error = null;
+        return;
+    }
+    showValue(ZERO);
+}
+
 // RAN#: 0.000 to 0.999, always with three decimals.
 function randomNumber() {
     const n = Math.floor(randomUnit() * 1000);
@@ -4202,16 +4254,36 @@ function randomNumber() {
     showValue(decFromText(false, text), text);
 }
 
-// Expression stack: + and - and =. The displayed number is not on the
-// stack.
+// Expression stack: operators with precedence, brackets and =.
+// As in the manual (p. 8), there are six registers. Each holds up to three
+// open brackets and then one pending operation, like "((( 5 +", so brackets
+// nest 18 deep. The displayed number is not on the stack.
 //
-// state.stack holds frozen frames { value, op }, oldest first: the left
-// operand and the operation waiting for its right operand.
+// state.stack holds frozen frames { parens, value, op, prec }, oldest first.
+// value is the left operand, or null for a level of brackets only; prec is
+// the precedence of op.
+//
+// Actions work on a copy of the stack and store it at the end, so when an
+// error is thrown part-way state.stack is untouched. That is what lets C
+// release "-[ -" and carry on.
 
-const OPERATORS = { "+": { fn: decAdd }, "-": { fn: decSub } };
+const MAX_LEVELS = 6;
+const MAX_PARENS_PER_LEVEL = 3;
 
-function frame(value, op) {
-    return Object.freeze({ value, op });
+// Precedences must be above 0, which the brackets use.
+const OPERATORS = {
+    "*": { prec: 4, fn: decMul },
+    "/": { prec: 4, fn: decDiv },
+    "+": { prec: 3, fn: decAdd },
+    "-": { prec: 3, fn: decSub },
+};
+
+function frame(parens, value = null, op = null, prec = null) {
+    return Object.freeze({ parens, value, op, prec });
+}
+
+function openParens(stack = state.stack) {
+    return stack.reduce((n, f) => n + f.parens, 0);
 }
 
 // a op b. In BASE-N every step is cut to a 32-bit integer.
@@ -4220,29 +4292,95 @@ function applyOp(a, op, b) {
     return isBaseN() ? decFromInt(decToInt32(r)) : r;
 }
 
-// Works out everything pending, with x as the right operand.
-function collapse(st, x) {
+// Works out the pending operations on top of st of at least minPrec, with x
+// as the right operand, and stops at an open bracket. Changes st in place
+// and returns the new x.
+function collapse(st, x, minPrec) {
     while (st.length) {
-        const top = st.pop();
+        const top = st[st.length - 1];
+        if (top.op === null || top.prec < minPrec) {
+            break;
+        }
         x = applyOp(top.value, top.op, x);
+        st.pop();
+        if (top.parens > 0) {
+            st.push(frame(top.parens));
+            break;
+        }
     }
     return x;
 }
 
-// A second operator straight after the first replaces it.
+function pushLevel(st, f) {
+    if (st.length >= MAX_LEVELS) {
+        throw new CalcStackError();
+    }
+    st.push(f);
+}
+
+// Real unit: a second operator straight after the first replaces it with
+// its own precedence, not the first one's as the manual (p. 10) says.
 function pressOperator(op) {
     const st = [...state.stack];
     const top = st[st.length - 1];
     let x = currentValue();
-    if (state.awaitingOperand && top) {
+    if (state.awaitingOperand && top && top.op !== null) {
         st.pop();
+        if (top.parens > 0) {
+            st.push(frame(top.parens));
+        }
         x = top.value;
     }
-    x = collapse(st, x);
-    st.push(frame(x, op));
+    const prec = OPERATORS[op].prec;
+    x = collapse(st, x, prec);
+    const t = st[st.length - 1];
+    if (t && t.op === null) {
+        // "( 2 +" fills the bracket's level
+        st[st.length - 1] = frame(t.parens, x, op, prec);
+    } else {
+        pushLevel(st, frame(0, x, op, prec));
+    }
     state.stack = st;
     showValue(x);
     state.awaitingOperand = true;
+}
+
+// The display is dropped and shows "C01".."C18" until a number is entered.
+function pressLParen() {
+    const st = [...state.stack];
+    const top = st[st.length - 1];
+    if (top && top.op === null && top.parens < MAX_PARENS_PER_LEVEL) {
+        st[st.length - 1] = frame(top.parens + 1);
+    } else {
+        pushLevel(st, frame(1));
+    }
+    state.stack = st;
+    showValue(ZERO);
+    state.parenOpened = true;
+}
+
+function pressRParen() {
+    if (openParens() === 0) {
+        return;
+    }
+    const st = [...state.stack];
+    let x = currentValue();
+    let top = st[st.length - 1];
+    // "5 + )": no right operand, so the operator is dropped
+    if (state.awaitingOperand && top && top.op !== null) {
+        st.pop();
+        if (top.parens > 0) {
+            st.push(frame(top.parens));
+        }
+        x = top.value;
+    }
+    x = collapse(st, x, 0);
+    top = st.pop();
+    if (top && top.parens > 1) {
+        st.push(frame(top.parens - 1));
+    }
+    state.stack = st;
+    showValue(x);
 }
 
 // M+ comes through here too.
@@ -4251,12 +4389,22 @@ function pressEquals() {
     let x = currentValue();
     const last = st[st.length - 1];
     // "5 + =" shows 5
-    if (state.awaitingOperand && last) {
+    if (state.awaitingOperand && last && last.op !== null) {
         st.pop();
+        if (last.parens > 0) {
+            st.push(frame(last.parens));
+        }
         x = last.value;
     }
+    while (st.length) {
+        x = collapse(st, x, 0);
+        const top = st.pop();
+        if (top && top.parens > 1) {
+            st.push(frame(top.parens - 1));
+        }
+    }
     state.stack = [];
-    showValue(collapse(st, x));
+    showValue(x);
 }
 
 // BASE-N mode. letter is shown in the last exponent digit, width is the
@@ -4322,6 +4470,7 @@ function enterBaseN() {
         input: null,
         binBlock: 0,
         awaitingOperand: false,
+        parenOpened: false,
     });
 }
 
@@ -4353,6 +4502,7 @@ function bnAddDigit(d) {
     if (!state.input) {
         state.input = Object.freeze({ bits: 0 });
         state.awaitingOperand = false;
+        state.parenOpened = false;
     }
     const next = state.input.bits * b.radix + d;
     if (next > b.max) {
@@ -4506,6 +4656,8 @@ const KEY_HANDLERS = {
     // Upper keypad, row 4
     "neg": { n: typeSign },
     "arrow": { ...noShift(typeBackspace), BASEN: noShift(bnBackspace) },
+    "lparen": noShift(pressLParen),
+    "rparen": { n: pressRParen },
     "min": noShift(memoryStore),
     "mr": noShift(memoryRecall),
 
@@ -4530,7 +4682,17 @@ const KEY_HANDLERS = {
         },
     },
     "exp": { ...noShift(expStart), BASEN: noShift(null) },
+    "c": noShift(clearEntry),
     "ac": { n: resetAll },
+    // Real unit: SHIFT x and SHIFT / do nothing in BASE-N.
+    "mul": {
+        n: () => pressOperator("*"),
+        BASEN: { n: () => pressOperator("*"), s: null },
+    },
+    "div": {
+        n: () => pressOperator("/"),
+        BASEN: { n: () => pressOperator("/"), s: null },
+    },
     // Real unit: SHIFT + and SHIFT - do nothing in BASE-N.
     "add": {
         n: () => pressOperator("+"),
