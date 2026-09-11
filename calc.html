@@ -4270,7 +4270,7 @@ function randomNumber() {
 const MAX_LEVELS = 6;
 const MAX_PARENS_PER_LEVEL = 3;
 
-// Precedences must be above 0, which the brackets use.
+// Precedences must be above 0, which closeParen uses.
 const OPERATORS = {
     "*": { prec: 4, fn: decMul },
     "/": { prec: 4, fn: decDiv },
@@ -4316,6 +4316,29 @@ function pushLevel(st, f) {
         throw new CalcStackError();
     }
     st.push(f);
+}
+
+// The right operand for ")" and "=". Straight after an operator there isn't
+// one, so the operator is dropped: "5 + =" shows 5.
+function takeOperand(st) {
+    const top = st[st.length - 1];
+    if (!state.awaitingOperand || !top || top.op === null) {
+        return currentValue();
+    }
+    st.pop();
+    if (top.parens > 0) {
+        st.push(frame(top.parens));
+    }
+    return top.value;
+}
+
+function closeParen(st, x) {
+    x = collapse(st, x, 0);
+    const top = st.pop();
+    if (top && top.parens > 1) {
+        st.push(frame(top.parens - 1));
+    }
+    return x;
 }
 
 // Real unit: a second operator straight after the first replaces it with
@@ -4364,21 +4387,7 @@ function pressRParen() {
         return;
     }
     const st = [...state.stack];
-    let x = currentValue();
-    let top = st[st.length - 1];
-    // "5 + )": no right operand, so the operator is dropped
-    if (state.awaitingOperand && top && top.op !== null) {
-        st.pop();
-        if (top.parens > 0) {
-            st.push(frame(top.parens));
-        }
-        x = top.value;
-    }
-    x = collapse(st, x, 0);
-    top = st.pop();
-    if (top && top.parens > 1) {
-        st.push(frame(top.parens - 1));
-    }
+    const x = closeParen(st, takeOperand(st));
     state.stack = st;
     showValue(x);
 }
@@ -4386,22 +4395,9 @@ function pressRParen() {
 // M+ comes through here too.
 function pressEquals() {
     const st = [...state.stack];
-    let x = currentValue();
-    const last = st[st.length - 1];
-    // "5 + =" shows 5
-    if (state.awaitingOperand && last && last.op !== null) {
-        st.pop();
-        if (last.parens > 0) {
-            st.push(frame(last.parens));
-        }
-        x = last.value;
-    }
+    let x = takeOperand(st);
     while (st.length) {
-        x = collapse(st, x, 0);
-        const top = st.pop();
-        if (top && top.parens > 1) {
-            st.push(frame(top.parens - 1));
-        }
+        x = closeParen(st, x);
     }
     state.stack = [];
     showValue(x);
