@@ -3908,6 +3908,166 @@ function formatValue(d) {
     return { main: `${sign}0.${fp}`, exp: null };
 }
 
+// Fractions (a b/c). A fraction is an ordinary value with an extra field,
+//   frac: { num, den, view, parts }
+// num and den are BigInts, den > 0, the sign is the value's neg, and they
+// aren't necessarily reduced. view is how it is shown:
+//   "asis"      as typed or printed (parts): 3/456/78, 1852/3600
+//   "mixed"     reduced, with the whole part split off: 8/11/13
+//   "improper"  reduced, no whole part: 115/13 (SHIFT d/c)
+//   "decimal"   as a decimal, but still exact underneath
+// The decimal fields always hold num / den cut to 14 digits, so the decimal
+// code works on a fraction unchanged and just drops frac.
+// A fraction has to fit the 12 cells, marks included; one that doesn't
+// becomes a plain decimal.
+
+const FRAC_MARK = "_";
+
+function fracValue(neg, num, den, view = "mixed", parts = null) {
+    if (den === 0n) {
+        throw new CalcOverflow();
+    }
+    const d = decDiv(decFromBig(num, 0), decFromBig(den, 0));
+    const frac = Object.freeze({ num, den, view, parts });
+    return Object.freeze({ ...(neg && num !== 0n ? decNeg(d) : d), frac });
+}
+
+function bigGcd(a, b) {
+    while (b) {
+        [a, b] = [b, a % b];
+    }
+    return a;
+}
+
+// Whole decimals count as exact next to a fraction: 1/2 + 3 = 3/1/2.
+function decIsInt(v) {
+    return decIsZero(v) || (v.exp >= 0 && v.digits.length <= v.exp + 1);
+}
+
+function isExact(v) {
+    return Boolean(v.frac) || decIsInt(v);
+}
+
+// An exact value as [n, d]: BigInts, n signed, d > 0.
+function toRational(v) {
+    if (v.frac) {
+        return [v.neg ? -v.frac.num : v.frac.num, v.frac.den];
+    }
+    const [c, s] = decToBig(v);
+    return [c * 10n ** BigInt(s), 1n]; // whole, so s >= 0
+}
+
+function fromRational(n, d) {
+    if (d === 0n) {
+        throw new CalcOverflow();
+    }
+    if (d < 0n) {
+        [n, d] = [-n, -d];
+    }
+    const neg = n < 0n;
+    if (neg) {
+        n = -n;
+    }
+    const g = bigGcd(n, d) || 1n;
+    const v = fracValue(neg, n / g, d / g, "mixed");
+    // A whole result, or one too long for the LCD, is a plain number again.
+    if (d / g === 1n || cellCount(fracText(v)) > DISPLAY_DIGITS) {
+        return Object.freeze({ neg: v.neg, digits: v.digits, exp: v.exp });
+    }
+    return v;
+}
+
+function fracOp(a, op, b) {
+    const [an, ad] = toRational(a);
+    const [bn, bd] = toRational(b);
+    switch (op) {
+        case "+":
+            return fromRational(an * bd + bn * ad, ad * bd);
+        case "-":
+            return fromRational(an * bd - bn * ad, ad * bd);
+        case "*":
+            return fromRational(an * bn, ad * bd);
+        case "/":
+            return fromRational(an * bd, ad * bn);
+    }
+    throw new Error(`Bad operator ${op}`);
+}
+
+// Called before a result is shown: a fraction is reduced and shown as a
+// mixed number. Fractions in decimal view are left as they are.
+function settleValue(v) {
+    // Real unit: once shown as a decimal it stays that way, still exact.
+    if (!v.frac || v.frac.view === "decimal") {
+        return v;
+    }
+    const [n, d] = toRational(v);
+    return fromRational(n, d);
+}
+
+function withFracView(v, view) {
+    return Object.freeze({ ...v, frac: Object.freeze({ ...v.frac, view }) });
+}
+
+// LCD cells a display text uses; the sign and points take none.
+function cellCount(text) {
+    return text.replace(/^-/, "").replace(/\./g, "").length;
+}
+
+// e.g. "-32/105" for view "improper"; no trailing ".".
+function fracText(v) {
+    const { num, den, view, parts } = v.frac;
+    const sign = v.neg ? "-" : "";
+    if (view === "asis") {
+        return sign + parts.join(FRAC_MARK);
+    }
+    const g = bigGcd(num, den) || 1n;
+    const [n, d] = [num / g, den / g];
+    if (d === 1n) {
+        return sign + String(n);
+    }
+    if (view === "improper") {
+        return `${sign}${n}${FRAC_MARK}${d}`;
+    }
+    const w = n / d;
+    const r = n % d;
+    return sign + (w ? `${w}${FRAC_MARK}` : "") + `${r}${FRAC_MARK}${d}`;
+}
+
+// a b/c: adds a fraction mark while typing. On a fraction it switches
+// between the fraction and its decimal. Does nothing on a decimal.
+function pressFrac() {
+    const inp = state.input;
+    if (inp) {
+        if (inp.mant === undefined || inp.exp || inp.mant.includes(".")) {
+            return;
+        }
+        const parts = inp.fracParts ?? [];
+        // At most two marks, and never in the last cell.
+        if (parts.length >= 2 || inputCells(inp) >= DISPLAY_DIGITS - 1) {
+            return;
+        }
+        setInput({ fracParts: Object.freeze([...parts, inp.mant]), mant: "" });
+        return;
+    }
+    const v = state.value;
+    if (!v.frac) {
+        return;
+    }
+    state.value = withFracView(v, v.frac.view === "decimal" ? "mixed" : "decimal");
+}
+
+// SHIFT d/c: switches between improper and mixed.
+function pressImproper() {
+    if (state.input?.fracParts) {
+        showValue(currentValue());
+    }
+    const v = state.value;
+    if (state.input || !v.frac) {
+        return;
+    }
+    state.value = withFracView(v, v.frac.view === "improper" ? "mixed" : "improper");
+}
+
 // Calculator data, power-on, AC and rendering.
 
 const ANGLE_UNITS = ["D", "R", "G"];
@@ -4032,6 +4192,9 @@ function valueText(v, text) {
     if (text) {
         return { main: text, exp: "" };
     }
+    if (v.frac && v.frac.view !== "decimal") {
+        return { main: `${fracText(v)}.`, exp: "" };
+    }
     const f = formatValue(v);
     return { main: f.main, exp: f.exp ?? "" };
 }
@@ -4073,8 +4236,10 @@ function setAngleUnit(unit) {
 const MAX_ENTRY_DIGITS = DISPLAY_DIGITS;
 
 // state.input is null or one of these, frozen and replaced on every key:
-//   { mant, neg, exp }  typed digits. mant has no sign and at most one "."
-//       ("12.5"). exp is null until EXP, then { digits, neg }.
+//   { mant, neg, exp, fracParts? }  typed digits. mant has no sign and at
+//       most one "." ("12.5"). exp is null until EXP, then { digits, neg }.
+//       fracParts holds the parts before each fraction mark, so 4/5/6 is
+//       ["4", "5"] with mant "6".
 //   { base, baseText, exp }  EXP pressed on a finished value; only the
 //       exponent can be typed.
 //   { bits }  BASE-N digits, the unsigned 32-bit pattern (see bnAddDigit).
@@ -4089,12 +4254,22 @@ function inputValue(inp) {
     if ("bits" in inp) {
         return decFromInt(signed32(inp.bits));
     }
+    if (inp.fracParts) {
+        // shown as typed until an operator or = reduces it
+        const parts = [...inp.fracParts, inp.mant || "0"];
+        const [w, n, d] = (parts.length === 3 ? parts : ["0", ...parts]).map(BigInt);
+        return fracValue(inp.neg, w * d + n, d, "asis", Object.freeze(parts));
+    }
     const v = inp.base ?? decFromText(inp.neg, inp.mant);
     return inp.exp ? decTimesPowerOf10(v, (inp.exp.neg ? -1 : 1) * Number(inp.exp.digits)) : v;
 }
 
 // { main, exp } for a decimal input. Whole numbers get a trailing ".".
 function inputText(inp) {
+    if (inp.fracParts) {
+        const text = [...inp.fracParts, inp.mant].join(FRAC_MARK);
+        return { main: `${inp.neg ? "-" : ""}${text}.`, exp: "" };
+    }
     const main = inp.base
         ? valueText(inp.base, inp.baseText).main
         : (inp.neg ? "-" : "") +
@@ -4102,14 +4277,18 @@ function inputText(inp) {
     return { main, exp: inp.exp ? (inp.exp.neg ? "-" : "") + inp.exp.digits : "" };
 }
 
-// Typed digits that aren't zero ("0.00" is zero).
+// Typed digits that aren't zero ("0.00" is zero, a fraction isn't).
 function isTyping() {
     const inp = state.input;
-    return inp !== null && inp.mant !== undefined && !/^[0.]*$/.test(inp.mant);
+    return (
+        inp !== null &&
+        inp.mant !== undefined &&
+        (Boolean(inp.fracParts) || !/^[0.]*$/.test(inp.mant))
+    );
 }
 
 function inputCells(inp) {
-    return inp.mant.replace(".", "").length;
+    return [...(inp.fracParts ?? []), inp.mant].join(FRAC_MARK).replace(".", "").length;
 }
 
 function startNewNumber() {
@@ -4136,6 +4315,9 @@ function entryAddDigit(d) {
 
 function entryAddDot() {
     startNewNumber();
+    if (state.input.fracParts) {
+        return;
+    }
     if (!state.input.mant.includes(".")) {
         setInput({ mant: `${state.input.mant}.` });
     }
@@ -4164,7 +4346,15 @@ function entryBackspace() {
     if (!inp) {
         return; // finished values can't be edited
     }
-    const mant = inp.mant.slice(0, -1) || "0";
+    if (inp.mant === "" && inp.fracParts) {
+        const parts = inp.fracParts.slice(0, -1);
+        setInput({
+            mant: inp.fracParts[inp.fracParts.length - 1],
+            fracParts: parts.length ? Object.freeze(parts) : undefined,
+        });
+        return;
+    }
+    const mant = inp.mant.slice(0, -1) || (inp.fracParts ? "" : "0");
     setInput({ mant });
     if (!isTyping()) {
         setInput({ neg: false }); // no "-0"
@@ -4203,16 +4393,17 @@ function typeBackspace() {
     entryBackspace();
 }
 
-// EXP starts the exponent ("00") on a non-zero number. On zero, or straight
-// after an operator, it gives pi instead. Real unit: a typed "0.0" counts
-// as non-zero here.
+// EXP starts the exponent ("00") on a non-zero number. On zero, straight
+// after an operator, or on a fraction, it gives pi instead. Real unit: a
+// typed "0.0" counts as non-zero here.
 function expStart() {
     const inp = state.input;
-    if (inp?.exp) {
+    if (inp?.exp || inp?.fracParts) {
         return;
     }
     const givesPi =
         state.awaitingOperand ||
+        (!inp && Boolean(state.value.frac)) ||
         (inp
             ? inp.mant === "0" || inp.mant === "0."
             : decIsZero(state.value) && !state.valueText);
@@ -4282,6 +4473,9 @@ const OPERATORS = {
     "-": { prec: 3, fn: decSub },
 };
 
+// Worked out exactly on fractions (fracOp).
+const FRACTION_OPS = { "+": true, "-": true, "*": true, "/": true };
+
 function frame(parens, value = null, op = null, prec = null) {
     return Object.freeze({ parens, value, op, prec });
 }
@@ -4290,9 +4484,16 @@ function openParens(stack = state.stack) {
     return stack.reduce((n, f) => n + f.parens, 0);
 }
 
-// a op b. In BASE-N every step is cut to a 32-bit integer.
+// a op b. A fraction with another exact value gives an exact fraction,
+// otherwise a decimal. In BASE-N every step is cut to a 32-bit integer.
 function applyOp(a, op, b) {
-    const r = OPERATORS[op].fn(a, b);
+    const exact = (a.frac || b.frac) && isExact(a) && isExact(b) && op in FRACTION_OPS;
+    let r = exact ? fracOp(a, op, b) : OPERATORS[op].fn(a, b);
+    // Real unit: with a fraction in decimal view, the result is exact but no
+    // longer a fraction, so a b/c can't turn it back.
+    if (r.frac && (a.frac?.view === "decimal" || b.frac?.view === "decimal")) {
+        r = Object.freeze({ neg: r.neg, digits: r.digits, exp: r.exp });
+    }
     return isBaseN() ? decFromInt(decToInt32(r)) : r;
 }
 
@@ -4359,7 +4560,7 @@ function pressOperator(op) {
         x = top.value;
     }
     const prec = OPERATORS[op].prec;
-    x = collapse(st, x, prec);
+    x = settleValue(collapse(st, x, prec));
     const t = st[st.length - 1];
     if (t && t.op === null) {
         // "( 2 +" fills the bracket's level
@@ -4391,7 +4592,7 @@ function pressRParen() {
         return;
     }
     const st = [...state.stack];
-    const x = closeParen(st, takeOperand(st));
+    const x = settleValue(closeParen(st, takeOperand(st)));
     state.stack = st;
     showValue(x);
 }
@@ -4404,7 +4605,7 @@ function pressEquals() {
         x = closeParen(st, x);
     }
     state.stack = [];
-    showValue(x);
+    showValue(settleValue(x));
 }
 
 // BASE-N mode. letter is shown in the last exponent digit, width is the
@@ -4684,17 +4885,23 @@ function parseConstantNumber(text) {
     return decFromText(m[1] === "-", m[2], Number(m[3] ?? 0));
 }
 
-// Fractions such as 1852/3600 are divided out.
+// Fractions such as 1852/3600 stay as printed.
 function constantValue(n) {
     const text = CONSTANTS[n - 1][3];
     const m = /^(-?)(\d+)\/(\d+)$/.exec(text);
     if (m) {
-        return decDiv(decFromText(m[1] === "-", m[2]), decFromText(false, m[3]));
+        return fracValue(
+            m[1] === "-",
+            BigInt(m[2]),
+            BigInt(m[3]),
+            "asis",
+            Object.freeze([m[2], m[3]]),
+        );
     }
     return parseConstantNumber(text);
 }
 
-// Negatives, decimals and anything over 128 give "-E-".
+// Negatives, fractions and anything over 128 give "-E-".
 function typedConstantIndex() {
     const v = currentValue();
     const isInt = v.exp >= 0 && v.digits.length <= v.exp + 1;
@@ -4834,6 +5041,8 @@ const KEY_HANDLERS = {
 
     // Upper keypad, row 3: the hex digits A-F in BASE-N
     "frac": {
+        n: pressFrac,
+        s: pressImproper,
         BASEN: { n: () => bnAddDigit(10) },
     },
     "dms": {
