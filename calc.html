@@ -4465,12 +4465,17 @@ function randomNumber() {
 const MAX_LEVELS = 6;
 const MAX_PARENS_PER_LEVEL = 3;
 
-// Precedences must be above 0, which closeParen uses.
+// The manual doesn't place the logic operations; this is the order later
+// Casio models give. Precedences must be above 0, which closeParen uses.
 const OPERATORS = {
     "*": { prec: 4, fn: decMul },
     "/": { prec: 4, fn: decDiv },
     "+": { prec: 3, fn: decAdd },
     "-": { prec: 3, fn: decSub },
+    "and": { prec: 2, fn: bnLogic((a, b) => a & b) },
+    "or": { prec: 1, fn: bnLogic((a, b) => a | b) },
+    "xor": { prec: 1, fn: bnLogic((a, b) => a ^ b) },
+    "xnor": { prec: 1, fn: bnLogic((a, b) => ~(a ^ b)) },
 };
 
 // Worked out exactly on fractions (fracOp).
@@ -4719,6 +4724,26 @@ function bnBackspace() {
     state.input = Object.freeze({
         bits: Math.floor(state.input.bits / BASES[settings.base].radix),
     });
+}
+
+// NEG (+/- in BASE-N): two's complement.
+function bnNegate() {
+    state.value = decFromInt(signed32(-bnUnsignedBits()));
+    state.input = null;
+    state.awaitingOperand = false;
+}
+
+// AND OR XOR XNOR, bitwise on the 32-bit patterns. fn takes and returns
+// 32-bit integers.
+function bnLogic(fn) {
+    return (a, b) => decFromInt(signed32(fn(decToInt32(a), decToInt32(b))));
+}
+
+// NOT (1/x in BASE-N) flips all 32 bits.
+function bnNot() {
+    state.value = decFromInt(signed32(~bnUnsignedBits()));
+    state.input = null;
+    state.awaitingOperand = false;
 }
 
 // BLOCK (. in BASE-N) shows the next 8-bit block in binary, wrapping round.
@@ -5046,6 +5071,23 @@ const KEY_HANDLERS = {
     },
     "mode": { n: toggleMode, s: toggleMode },
 
+    // Upper keypad, row 2. In BASE-N: NOT AND OR XOR XNOR.
+    "recip": {
+        BASEN: { n: bnNot },
+    },
+    "sqrt": {
+        BASEN: { n: () => pressOperator("and") },
+    },
+    "sq": {
+        BASEN: { n: () => pressOperator("or") },
+    },
+    "log": {
+        BASEN: { n: () => pressOperator("xor") },
+    },
+    "ln": {
+        BASEN: { n: () => pressOperator("xnor") },
+    },
+
     // Upper keypad, row 3: the hex digits A-F in BASE-N
     "frac": {
         n: pressFrac,
@@ -5067,7 +5109,10 @@ const KEY_HANDLERS = {
     },
 
     // Upper keypad, row 4
-    "neg": { n: typeSign },
+    "neg": {
+        n: typeSign,
+        BASEN: { n: bnNegate },
+    },
     "arrow": { ...noShift(typeBackspace), BASEN: noShift(bnBackspace) },
     "lparen": noShift(pressLParen),
     "rparen": { n: pressRParen },
