@@ -4963,6 +4963,22 @@ function recallConstant() {
     state.constShown = true;
 }
 
+// Single-input functions such as 1/x. A function replaces the
+// displayed number with fn(x) as a finished value and leaves anything
+// pending alone.
+// Domain errors throw CalcOverflow.
+
+const ONE = decFromInt(1);
+
+function applyFunction(fn) {
+    showValue(fn(currentValue()));
+}
+
+// 1/x always gives a decimal, even from a fraction.
+function reciprocal(x) {
+    return decDiv(ONE, x);
+}
+
 // Key actions and the key dispatch table.
 
 // SHIFT and MODE are cleared by the key wiring after any other key.
@@ -5073,6 +5089,7 @@ const KEY_HANDLERS = {
 
     // Upper keypad, row 2. In BASE-N: NOT AND OR XOR XNOR.
     "recip": {
+        n: () => applyFunction(reciprocal),
         BASEN: { n: bnNot },
     },
     "sqrt": {
