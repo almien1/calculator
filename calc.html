@@ -3741,8 +3741,14 @@ function decIsZero(d) {
     return d.digits === "0";
 }
 
-// coef * 10^scale as a value, cut to 14 digits. Below 1E-99 gives 0, 1E100
-// and over throws CalcOverflow.
+// The real unit snaps a result that is within 7 units of the 14th digit of
+// an 11-digit value to that value: 1.9999999999997 -> 2, 1.2299999999999
+// -> 1.23. 9 units away is kept; 8 hasn't been tested.
+const SNAP_DIGITS = 11;
+const SNAP_UNITS = 7;
+
+// coef * 10^scale as a value: cut to 14 digits, then snapped. Below 1E-99
+// gives 0, 1E100 and over throws CalcOverflow.
 function decFromBig(coef, scale) {
     const neg = coef < 0n;
     if (neg) {
@@ -3752,8 +3758,19 @@ function decFromBig(coef, scale) {
         return ZERO;
     }
     let digits = coef.toString();
-    const exp = scale + digits.length - 1;
-    digits = digits.slice(0, INTERNAL_DIGITS);
+    let exp = scale + digits.length - 1;
+    digits = digits.slice(0, INTERNAL_DIGITS).padEnd(INTERNAL_DIGITS, "0");
+    // in units of the 14th digit
+    const tail = Number(digits.slice(SNAP_DIGITS));
+    const tailRoom = 10 ** (INTERNAL_DIGITS - SNAP_DIGITS);
+    if (tail <= SNAP_UNITS) {
+        digits = digits.slice(0, SNAP_DIGITS);
+    } else if (tail >= tailRoom - SNAP_UNITS) {
+        digits = (BigInt(digits.slice(0, SNAP_DIGITS)) + 1n).toString();
+        if (digits.length > SNAP_DIGITS) {
+            exp += 1; // 9.9999999999997 -> 10
+        }
+    }
     if (exp > MAX_EXP) {
         throw new CalcOverflow();
     }
@@ -4963,7 +4980,7 @@ function recallConstant() {
     state.constShown = true;
 }
 
-// Single-input functions such as 1/x. A function replaces the
+// Single-input functions such as 1/x, x^2 and sqrt. A function replaces the
 // displayed number with fn(x) as a finished value and leaves anything
 // pending alone.
 // Domain errors throw CalcOverflow.
@@ -4974,9 +4991,48 @@ function applyFunction(fn) {
     showValue(fn(currentValue()));
 }
 
-// 1/x always gives a decimal, even from a fraction.
+// 1/x, x^2 and sqrt always give a decimal, even from a fraction.
 function reciprocal(x) {
     return decDiv(ONE, x);
+}
+
+function square(x) {
+    return decMul(x, x);
+}
+
+// The largest r with r^2 <= n.
+function integerSquareRoot(n) {
+    if (n < 2n) {
+        return n;
+    }
+    let x = 1n << BigInt(Math.ceil(n.toString(2).length / 2)); // >= sqrt(n)
+    for (;;) {
+        const y = (x + n / x) >> 1n;
+        if (y >= x) {
+            return x;
+        }
+        x = y;
+    }
+}
+
+function squareRoot(x) {
+    if (x.neg) {
+        throw new CalcOverflow();
+    }
+    if (decIsZero(x)) {
+        return ZERO;
+    }
+    return bigSquareRoot(...decToBig(x));
+}
+
+// sqrt(c * 10^s) for c > 0, from at least 32 digits and an even exponent,
+// so the root has 16 or more.
+function bigSquareRoot(c, s) {
+    let t = Math.max(0, 32 - c.toString().length);
+    if ((s - t) % 2 !== 0) {
+        t += 1;
+    }
+    return decFromBig(integerSquareRoot(c * 10n ** BigInt(t)), (s - t) / 2);
 }
 
 // Key actions and the key dispatch table.
@@ -5093,9 +5149,11 @@ const KEY_HANDLERS = {
         BASEN: { n: bnNot },
     },
     "sqrt": {
+        n: () => applyFunction(squareRoot),
         BASEN: { n: () => pressOperator("and") },
     },
     "sq": {
+        n: () => applyFunction(square),
         BASEN: { n: () => pressOperator("or") },
     },
     "log": {
