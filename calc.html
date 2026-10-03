@@ -4991,7 +4991,7 @@ function applyFunction(fn) {
     showValue(fn(currentValue()));
 }
 
-// 1/x, x^2 and sqrt always give a decimal, even from a fraction.
+// 1/x, x^2, sqrt and cbrt always give a decimal, even from a fraction.
 function reciprocal(x) {
     return decDiv(ONE, x);
 }
@@ -5033,6 +5033,34 @@ function bigSquareRoot(c, s) {
         t += 1;
     }
     return decFromBig(integerSquareRoot(c * 10n ** BigInt(t)), (s - t) / 2);
+}
+
+// The largest r with r^3 <= n.
+function integerCubeRoot(n) {
+    if (n < 2n) {
+        return n;
+    }
+    let x = 1n << BigInt(Math.ceil(n.toString(2).length / 3)); // >= cbrt(n)
+    for (;;) {
+        const y = (2n * x + n / (x * x)) / 3n;
+        if (y >= x) {
+            return x;
+        }
+        x = y;
+    }
+}
+
+function cubeRoot(x) {
+    if (decIsZero(x)) {
+        return ZERO;
+    }
+    const [c, s] = decToBig(x);
+    const a = c < 0n ? -c : c;
+    // At least 48 digits and an exponent that is a multiple of 3.
+    let t = Math.max(0, 48 - a.toString().length);
+    t += (((s - t) % 3) + 3) % 3;
+    const r = decFromBig(integerCubeRoot(a * 10n ** BigInt(t)), (s - t) / 3);
+    return x.neg ? decNeg(r) : r;
 }
 
 // Key actions and the key dispatch table.
@@ -5186,6 +5214,7 @@ const KEY_HANDLERS = {
     // Upper keypad, row 4
     "neg": {
         n: typeSign,
+        s: () => applyFunction(cubeRoot),
         BASEN: { n: bnNegate },
     },
     "arrow": { ...noShift(typeBackspace), BASEN: noShift(bnBackspace) },
