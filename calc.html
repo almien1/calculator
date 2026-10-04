@@ -4980,7 +4980,7 @@ function recallConstant() {
     state.constShown = true;
 }
 
-// Single-input functions such as 1/x, x^2 and sqrt. A function replaces the
+// Single-input functions such as 1/x, x^2 and x!. A function replaces the
 // displayed number with fn(x) as a finished value and leaves anything
 // pending alone.
 // Domain errors throw CalcOverflow.
@@ -5061,6 +5061,26 @@ function cubeRoot(x) {
     t += (((s - t) % 3) + 3) % 3;
     const r = decFromBig(integerCubeRoot(a * 10n ** BigInt(t)), (s - t) / 3);
     return x.neg ? decNeg(r) : r;
+}
+
+// x! is worked out as x * (x - 1) * ... * 2, cut to 14 digits at each step.
+// Real unit: 38!, 60! and 65! end in 6, 4 and 8, which only this order
+// gives; the exact values end in 7, 4 and 8.
+function factorial(x) {
+    if (x.neg || !decIsInt(x)) {
+        throw new CalcOverflow();
+    }
+    const [c, s] = decToBig(x);
+    const n = c * 10n ** BigInt(s);
+    // Shortcut: from 70 down the product passes 1E100 within 50 steps anyway.
+    if (n > 69n) {
+        throw new CalcOverflow();
+    }
+    let r = ONE;
+    for (let k = n; k >= 2n; k--) {
+        r = decMul(r, decFromBig(k, 0));
+    }
+    return r;
 }
 
 // Key actions and the key dispatch table.
@@ -5174,6 +5194,7 @@ const KEY_HANDLERS = {
     // Upper keypad, row 2. In BASE-N: NOT AND OR XOR XNOR.
     "recip": {
         n: () => applyFunction(reciprocal),
+        s: () => applyFunction(factorial),
         BASEN: { n: bnNot },
     },
     "sqrt": {
