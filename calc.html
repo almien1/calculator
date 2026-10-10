@@ -4980,7 +4980,88 @@ function recallConstant() {
     state.constShown = true;
 }
 
-// Single-input functions such as 1/x, x^2 and x!. A function replaces the
+// Fixed-point maths for the transcendental functions. A fixed number is a
+// BigInt F meaning F / 10^45, far more than the 14 digits kept, so a series
+// that should give exactly 3 but gives 2.99...9997 still comes out right
+// once fixedToDec rounds it to 25 digits.
+
+const FIX_PLACES = 45;
+const FIX_ONE = 10n ** BigInt(FIX_PLACES);
+const FIX_ROUND_DIGITS = 25;
+
+// From decimal text with up to 50 decimals, for the constants.
+function fixedFromText(text) {
+    const [ip, fp = ""] = text.split(".");
+    return BigInt(ip + fp.padEnd(50, "0").slice(0, 50)) / 10n ** BigInt(50 - FIX_PLACES);
+}
+
+const FIX_LN2 = fixedFromText("0.69314718055994530941723212145817656807550013436026");
+const FIX_LN10 = fixedFromText("2.30258509299404568401799145468436420760110148862877");
+const FIX_SQRT10 = fixedFromText("3.16227766016837933199889354443271853371955513932522");
+const FIX_SQRT2 = fixedFromText("1.41421356237309504880168872420969807856967187537694");
+
+function fixedMul(a, b) {
+    return (a * b) / FIX_ONE;
+}
+function fixedDiv(a, b) {
+    return (a * FIX_ONE) / b;
+}
+
+// f * 10^exp10 as a value: rounded to 25 digits, then cut and snapped like
+// any other result.
+function fixedToDec(f, exp10 = 0) {
+    const neg = f < 0n;
+    let a = neg ? -f : f;
+    let scale = exp10 - FIX_PLACES;
+    const cut = a.toString().length - FIX_ROUND_DIGITS;
+    if (cut > 0) {
+        const p = 10n ** BigInt(cut);
+        a = (a + p / 2n) / p;
+        scale += cut;
+    }
+    return decFromBig(neg ? -a : a, scale);
+}
+
+// ln x = lnM + j * ln2 + e * ln10 with the mantissa M in [1/sqrt2, sqrt2).
+// j and e are small integers, so callers can add them in exactly.
+function splitForLn(x) {
+    const len = x.digits.length;
+    // 1 <= m < 10
+    let m = (BigInt(x.digits) * FIX_ONE) / 10n ** BigInt(len - 1);
+    let e = x.exp;
+    if (m >= FIX_SQRT10) {
+        m /= 10n;
+        e += 1;
+    }
+    // now 1/sqrt10 <= m < sqrt10
+    let j = 0;
+    while (m >= FIX_SQRT2) {
+        m /= 2n;
+        j += 1;
+    }
+    while (m * FIX_SQRT2 < FIX_ONE * FIX_ONE) {
+        m *= 2n;
+        j -= 1;
+    }
+    // now 1/sqrt2 <= m < sqrt2
+    // ln m = 2 atanh(z), z = (m - 1)/(m + 1), |z| <= 0.172
+    const z = fixedDiv(m - FIX_ONE, m + FIX_ONE);
+    const z2 = fixedMul(z, z);
+    let term = z;
+    let sum = 0n;
+    for (let k = 1n; term !== 0n; k += 2n) {
+        sum += term / k;
+        term = fixedMul(term, z2);
+    }
+    return { lnM: 2n * sum, j, e };
+}
+
+function fixedLog10(x) {
+    const { lnM, j, e } = splitForLn(x);
+    return fixedDiv(lnM + BigInt(j) * FIX_LN2, FIX_LN10) + BigInt(e) * FIX_ONE;
+}
+
+// Single-input functions such as 1/x, log and x!. A function replaces the
 // displayed number with fn(x) as a finished value and leaves anything
 // pending alone.
 // Domain errors throw CalcOverflow.
@@ -5081,6 +5162,14 @@ function factorial(x) {
         r = decMul(r, decFromBig(k, 0));
     }
     return r;
+}
+
+// log is worked out to 45 places in fixed point.
+function commonLog(x) {
+    if (x.neg || decIsZero(x)) {
+        throw new CalcOverflow();
+    }
+    return fixedToDec(fixedLog10(x));
 }
 
 // Key actions and the key dispatch table.
@@ -5206,6 +5295,7 @@ const KEY_HANDLERS = {
         BASEN: { n: () => pressOperator("or") },
     },
     "log": {
+        n: () => applyFunction(commonLog),
         BASEN: { n: () => pressOperator("xor") },
     },
     "ln": {
