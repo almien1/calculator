@@ -5007,6 +5007,12 @@ function fixedDiv(a, b) {
     return (a * FIX_ONE) / b;
 }
 
+function decToFixed(d) {
+    const [c, s] = decToBig(d);
+    const shift = s + FIX_PLACES;
+    return shift >= 0 ? c * 10n ** BigInt(shift) : c / 10n ** BigInt(-shift);
+}
+
 // f * 10^exp10 as a value: rounded to 25 digits, then cut and snapped like
 // any other result.
 function fixedToDec(f, exp10 = 0) {
@@ -5059,6 +5065,52 @@ function splitForLn(x) {
 function fixedLog10(x) {
     const { lnM, j, e } = splitForLn(x);
     return fixedDiv(lnM + BigInt(j) * FIX_LN2, FIX_LN10) + BigInt(e) * FIX_ONE;
+}
+
+function fixedLn(x) {
+    const { lnM, j, e } = splitForLn(x);
+    return lnM + BigInt(j) * FIX_LN2 + BigInt(e) * FIX_LN10;
+}
+
+// e^r for |r| up to about 1.2: Taylor series on r / 2^10, squared 10 times.
+function fixedExpSmall(r) {
+    const HALVINGS = 10;
+    const h = r / 2n ** BigInt(HALVINGS);
+    let term = FIX_ONE;
+    let sum = FIX_ONE;
+    for (let k = 1n; term !== 0n; k += 1n) {
+        term = fixedMul(term, h) / k;
+        sum += term;
+    }
+    for (let i = 0; i < HALVINGS; i++) {
+        sum = fixedMul(sum, sum);
+    }
+    return sum;
+}
+
+// e^X for X >= 0 as m * 10^k, m fixed in [1, 10). Callers limit X first,
+// since k grows with it.
+function expParts(X) {
+    let k = X / FIX_LN10;
+    let r = X - k * FIX_LN10;
+    if (r < 0n) {
+        r += FIX_LN10;
+        k -= 1n;
+    }
+    // 0 <= r < ln10
+    return { m: fixedExpSmall(r), k: Number(k) };
+}
+
+// e^X as a value. |X| is limited first so k stays small.
+function expToDec(X) {
+    if (X > 300n * FIX_ONE) {
+        throw new CalcOverflow();
+    }
+    if (X < -300n * FIX_ONE) {
+        return ZERO;
+    }
+    const { m, k } = expParts(X);
+    return fixedToDec(m, k);
 }
 
 // Single-input functions such as 1/x, log and x!. A function replaces the
@@ -5164,12 +5216,45 @@ function factorial(x) {
     return r;
 }
 
-// log is worked out to 45 places in fixed point.
+// log, 10^x, ln and e^x are worked out to 45 places in fixed point.
 function commonLog(x) {
     if (x.neg || decIsZero(x)) {
         throw new CalcOverflow();
     }
     return fixedToDec(fixedLog10(x));
+}
+
+// 10^x as 10^f * 10^n, with x split exactly into a whole n and 0 <= f < 1,
+// so a whole x gives an exact power.
+function antilog10(x) {
+    const X = decToFixed(x);
+    let n = X / FIX_ONE;
+    let f = X - n * FIX_ONE;
+    if (f < 0n) {
+        f += FIX_ONE;
+        n -= 1n;
+    }
+    if (n >= 100n) {
+        throw new CalcOverflow();
+    }
+    if (n < -100n) {
+        return ZERO;
+    }
+    if (f === 0n) {
+        return fixedToDec(FIX_ONE, Number(n));
+    }
+    return fixedToDec(fixedExpSmall(fixedMul(f, FIX_LN10)), Number(n));
+}
+
+function naturalLog(x) {
+    if (x.neg || decIsZero(x)) {
+        throw new CalcOverflow();
+    }
+    return fixedToDec(fixedLn(x));
+}
+
+function naturalExp(x) {
+    return expToDec(decToFixed(x));
 }
 
 // Key actions and the key dispatch table.
@@ -5296,9 +5381,12 @@ const KEY_HANDLERS = {
     },
     "log": {
         n: () => applyFunction(commonLog),
+        s: () => applyFunction(antilog10),
         BASEN: { n: () => pressOperator("xor") },
     },
     "ln": {
+        n: () => applyFunction(naturalLog),
+        s: () => applyFunction(naturalExp),
         BASEN: { n: () => pressOperator("xnor") },
     },
 
