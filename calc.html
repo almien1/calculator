@@ -5113,7 +5113,161 @@ function expToDec(X) {
     return fixedToDec(m, k);
 }
 
-// Single-input functions such as 1/x, log and x!. A function replaces the
+// Trigonometry
+
+const FIX_PI = fixedFromText("3.14159265358979323846264338327950288419716939937510");
+const FIX_HALF_PI = fixedFromText("1.57079632679489661923132169163975144209858469968755");
+// Radians per angle unit, and angle units per radian.
+const FIX_RAD_PER_UNIT = {
+    D: fixedFromText("0.01745329251994329576923690768488612713442871888542"),
+    R: FIX_ONE,
+    G: fixedFromText("0.01570796326794896619231321691639751442098584699688"),
+};
+const FIX_UNITS_PER_RAD = {
+    D: fixedFromText("57.29577951308232087679815481410517033240547246656432"),
+    R: FIX_ONE,
+    G: fixedFromText("63.66197723675813430755350534900574481378385829618258"),
+};
+// A quarter turn in each unit as [num, den]. In radians it is half the
+// 14-digit pi of the pi key, not the true pi/2 (see trigReduce).
+const QUARTER_TURN = { D: [90n, 1n], G: [100n, 1n], R: [15707963267949n, 10n ** 13n] };
+
+function bigFloorDiv(a, b) {
+    const q = a / b;
+    return a % b < 0n ? q - 1n : q;
+}
+
+function fixedSqrt(a) {
+    return integerSquareRoot(a * FIX_ONE);
+}
+
+// sin and cos of |r| <= pi/2 by Taylor series.
+function fixedSinSmall(r) {
+    const r2 = fixedMul(r, r);
+    let term = r;
+    let sum = r;
+    for (let k = 2n; term !== 0n; k += 2n) {
+        term = -fixedMul(term, r2) / (k * (k + 1n));
+        sum += term;
+    }
+    return sum;
+}
+
+function fixedCosSmall(r) {
+    const r2 = fixedMul(r, r);
+    let term = FIX_ONE;
+    let sum = FIX_ONE;
+    for (let k = 1n; term !== 0n; k += 2n) {
+        term = -fixedMul(term, r2) / (k * (k + 1n));
+        sum += term;
+    }
+    return sum;
+}
+
+// x in unit as q quarter turns plus r, returning { q: 0..3, sin, cos } of r.
+// Degrees and grads are reduced exactly, so sin 180 deg is exactly 0 and
+// tan 90 deg is "-E-".
+// Real unit: radians are reduced by the nearest multiple of 1.5707963267949
+// (half the 14-digit pi), and that product is cut to 14 digits. So pi sin
+// is exactly 0, and big angles lose digits: sin 1.5E10 = 0.69109284973,
+// where the true value is 0.69170450164.
+function trigReduce(x, unit) {
+    const X = decToFixed(x);
+    const limit =
+        unit === "D"
+            ? 9n * 10n ** 11n * FIX_ONE
+            : unit === "G"
+              ? 10n ** 12n * FIX_ONE
+              : 5n * 10n ** 9n * FIX_PI;
+    if ((X < 0n ? -X : X) >= limit) {
+        throw new CalcOverflow();
+    }
+    const [c, s] = decToBig(x);
+    const den = s < 0 ? 10n ** BigInt(-s) : 1n;
+    const num = s < 0 ? c : c * 10n ** BigInt(s);
+    let q;
+    let r; // in true radians
+    if (unit === "R") {
+        const [hn, hd] = QUARTER_TURN.R; // pi/2 = hn / hd
+        // x / (pi/2), rounded
+        q = bigFloorDiv(2n * num * hd + hn * den, 2n * hn * den);
+        // q * pi/2, cut to 14 digits
+        const [pc, ps] = cutTo14Digits(q * hn, -13);
+        // r = num/den - pc * 10^ps
+        r =
+            (num * FIX_ONE) / den -
+            (ps + FIX_PLACES >= 0
+                ? pc * 10n ** BigInt(ps + FIX_PLACES)
+                : pc / 10n ** BigInt(-ps - FIX_PLACES));
+    } else {
+        const quarter = QUARTER_TURN[unit][0] * den;
+        q = bigFloorDiv(num, quarter);
+        const rem = num - q * quarter;
+        r = (rem * FIX_HALF_PI) / quarter;
+    }
+    const quadrant = Number(((q % 4n) + 4n) % 4n);
+    if (r === 0n) {
+        return { q: quadrant, sin: 0n, cos: FIX_ONE };
+    }
+    return { q: quadrant, sin: fixedSinSmall(r), cos: fixedCosSmall(r) };
+}
+
+// coef * 10^scale cut to 14 digits, as [coef, scale], without the snap.
+function cutTo14Digits(coef, scale) {
+    const neg = coef < 0n;
+    let a = neg ? -coef : coef;
+    const extra = a.toString().length - INTERNAL_DIGITS;
+    if (extra > 0) {
+        a /= 10n ** BigInt(extra);
+        scale += extra;
+    }
+    return [neg ? -a : a, scale];
+}
+
+function fixedSinCos(x, unit) {
+    const { q, sin, cos } = trigReduce(x, unit);
+    return [
+        { sin, cos },
+        { sin: cos, cos: -sin },
+        { sin: -sin, cos: -cos },
+        { sin: -cos, cos: sin },
+    ][q];
+}
+
+// atan x = pi/2 - atan(1/x) for x > 1, then halved 3 times for the series.
+function fixedAtan(X) {
+    if (X < 0n) {
+        return -fixedAtan(-X);
+    }
+    if (X > FIX_ONE) {
+        return FIX_HALF_PI - fixedAtan(fixedDiv(FIX_ONE, X));
+    }
+    let x = X;
+    // atan x = 2 atan(x / (1 + sqrt(1 + x^2)))
+    for (let i = 0; i < 3; i++) {
+        x = fixedDiv(x, FIX_ONE + fixedSqrt(FIX_ONE + fixedMul(x, x)));
+    }
+    const x2 = fixedMul(x, x);
+    let term = x;
+    let sum = 0n;
+    for (let k = 1n; term !== 0n; k += 2n) {
+        sum += term / k;
+        term = -fixedMul(term, x2);
+    }
+    return sum * 8n;
+}
+
+function fixedAsin(X) {
+    if (X === FIX_ONE) {
+        return FIX_HALF_PI;
+    }
+    if (X === -FIX_ONE) {
+        return -FIX_HALF_PI;
+    }
+    return fixedAtan(fixedDiv(X, fixedSqrt(FIX_ONE - fixedMul(X, X))));
+}
+
+// Single-input functions such as 1/x, sin and x!. A function replaces the
 // displayed number with fn(x) as a finished value and leaves anything
 // pending alone.
 // Domain errors throw CalcOverflow.
@@ -5255,6 +5409,74 @@ function naturalLog(x) {
 
 function naturalExp(x) {
     return expToDec(decToFixed(x));
+}
+
+// Trigonometric functions, in settings.angleUnit
+
+// Below this size, sin x and tan x are x itself in radians, and the next
+// series term is under 1E-20 of the result. Worked out from x's digits,
+// because fixed point would lose a value this small.
+const TRIG_TINY_EXP = -10;
+
+// Radians <-> the angle unit by the factor k, keeping all of x's digits.
+function trigScaled(x, k) {
+    const [c, s] = decToBig(x);
+    return fixedToDec(c * k, s);
+}
+
+function sine(x) {
+    const unit = settings.angleUnit;
+    if (x.exp < TRIG_TINY_EXP) {
+        return trigScaled(x, FIX_RAD_PER_UNIT[unit]);
+    }
+    return fixedToDec(fixedSinCos(x, unit).sin);
+}
+
+function cosine(x) {
+    return fixedToDec(fixedSinCos(x, settings.angleUnit).cos);
+}
+
+// Degrees and grads reduce exactly, so tan 90 deg is "-E-"; radians never do.
+function tangent(x) {
+    const unit = settings.angleUnit;
+    if (x.exp < TRIG_TINY_EXP) {
+        return trigScaled(x, FIX_RAD_PER_UNIT[unit]);
+    }
+    const { sin, cos } = fixedSinCos(x, unit);
+    if (cos === 0n) {
+        throw new CalcOverflow();
+    }
+    return fixedToDec(fixedDiv(sin, cos));
+}
+
+function fromRadians(rad) {
+    return fixedToDec(fixedMul(rad, FIX_UNITS_PER_RAD[settings.angleUnit]));
+}
+
+function arcSine(x) {
+    const X = decToFixed(x);
+    if (X > FIX_ONE || X < -FIX_ONE) {
+        throw new CalcOverflow();
+    }
+    if (x.exp < TRIG_TINY_EXP) {
+        return trigScaled(x, FIX_UNITS_PER_RAD[settings.angleUnit]);
+    }
+    return fromRadians(fixedAsin(X));
+}
+
+function arcCosine(x) {
+    const X = decToFixed(x);
+    if (X > FIX_ONE || X < -FIX_ONE) {
+        throw new CalcOverflow();
+    }
+    return fromRadians(FIX_HALF_PI - fixedAsin(X));
+}
+
+function arcTangent(x) {
+    if (x.exp < TRIG_TINY_EXP) {
+        return trigScaled(x, FIX_UNITS_PER_RAD[settings.angleUnit]);
+    }
+    return fromRadians(fixedAtan(decToFixed(x)));
 }
 
 // Key actions and the key dispatch table.
@@ -5401,12 +5623,18 @@ const KEY_HANDLERS = {
     },
     "hyp": { BASEN: noShift(() => bnAddDigit(12)) },
     "sin": {
+        n: () => applyFunction(sine),
+        s: () => applyFunction(arcSine),
         BASEN: { n: () => bnAddDigit(13) },
     },
     "cos": {
+        n: () => applyFunction(cosine),
+        s: () => applyFunction(arcCosine),
         BASEN: { n: () => bnAddDigit(14) },
     },
     "tan": {
+        n: () => applyFunction(tangent),
+        s: () => applyFunction(arcTangent),
         BASEN: { n: () => bnAddDigit(15) },
     },
 
