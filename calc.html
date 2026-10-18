@@ -5866,9 +5866,15 @@ function isPrefixKey(name) {
     return PREFIX_KEYS.has(name) || (name === "hyp" && !isBaseN());
 }
 
-function onKeyClick(name) {
+// physicalShift: the computer's Shift key was held, which works as if SHIFT
+// had been pressed just before this key. Ignored while an error is showing,
+// as the real SHIFT is locked out then too.
+function onKeyClick(name, physicalShift = false) {
     if (state.error && !ERRORS[state.error].release.includes(name)) {
         return;
+    }
+    if (physicalShift && name !== "shift" && !state.error) {
+        setShift(true);
     }
     try {
         pressKey(name);
@@ -5892,12 +5898,12 @@ function onKeyClick(name) {
 
 document.querySelectorAll("#calc .key").forEach((el) => {
     const name = el.id.replace(/^key-/, "");
-    el.addEventListener("click", () => {
+    el.addEventListener("click", (ev) => {
         if (!KEY_HANDLERS[name]) {
             consolePrint(`Key ${name} is not implemented yet.`);
             return;
         }
-        onKeyClick(name);
+        onKeyClick(name, ev.shiftKey);
     });
 });
 
