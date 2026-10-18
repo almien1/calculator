@@ -4118,6 +4118,7 @@ const memories = { ...DEFAULT_MEMORIES };
 const DEFAULT_STATE = Object.freeze({
     shift: false,
     mode: false,
+    hyp: false,
 
     // The X register. value is the finished number shown; in BASE-N it is
     // always a 32-bit integer. valueText, if set, is shown instead of
@@ -4168,6 +4169,7 @@ function render() {
     setLcdIcon("S", state.shift);
     setLcdIcon("M", state.mode);
     setLcdIcon("MEM", !decIsZero(memories.M));
+    setLcdIcon("HYP", state.hyp);
     setLcdIcon("BASEN", isBaseN());
     setLcdIcon("LR", settings.calcMode === "LR");
     setLcdIcon("SD", settings.calcMode === "SD");
@@ -5113,6 +5115,36 @@ function expToDec(X) {
     return fixedToDec(m, k);
 }
 
+// ln F keeping all of F's digits.
+function fixedLnOfFixed(F) {
+    const digits = F.toString().replace(/0+$/, "");
+    return fixedLn({ digits, exp: F.toString().length - 1 - FIX_PLACES });
+}
+
+// atanh z for |z| <= 1/2: z + z^3/3 + z^5/5 + ...
+function fixedAtanhSmall(z) {
+    const z2 = fixedMul(z, z);
+    let term = z;
+    let sum = 0n;
+    for (let k = 1n; term !== 0n; k += 2n) {
+        sum += term / k;
+        term = fixedMul(term, z2);
+    }
+    return sum;
+}
+
+// sinh r for |r| <= 1, by series so there's no cancellation near 0.
+function fixedSinhSmall(r) {
+    const r2 = fixedMul(r, r);
+    let term = r;
+    let sum = r;
+    for (let k = 2n; term !== 0n; k += 2n) {
+        term = fixedMul(term, r2) / (k * (k + 1n));
+        sum += term;
+    }
+    return sum;
+}
+
 // Trigonometry
 
 const FIX_PI = fixedFromText("3.14159265358979323846264338327950288419716939937510");
@@ -5479,6 +5511,120 @@ function arcTangent(x) {
     return fromRadians(fixedAtan(decToFixed(x)));
 }
 
+// Hyperbolic functions (hyp). For sinh and cosh e^|x| must stay below
+// 1E100. For very large x the inverses use asinh x = acosh x = ln 2x, which
+// is exact far past 14 digits from 1E10 up.
+
+// Manual p. 13: the inverse functions need |x| < 5E99.
+function hypInputTooBig(x) {
+    return x.exp > 99 || (x.exp === 99 && Number(x.digits[0]) >= 5);
+}
+
+function sinhCosh(x) {
+    const X = decToFixed(x);
+    const A = X < 0n ? -X : X;
+    if (A > 231n * FIX_ONE) {
+        throw new CalcOverflow();
+    }
+    const { m, k } = expParts(A); // e^|x| = m * 10^k
+    // Real unit: an error even where sinh = e^|x| / 2 would still fit.
+    if (k > MAX_EXP) {
+        throw new CalcOverflow();
+    }
+    // e^-|x| on the same scale (* 10^-k): (1/m) * 10^-2k
+    const inv = 2 * k > FIX_PLACES + 5 ? 0n : fixedDiv(FIX_ONE, m) / 10n ** BigInt(2 * k);
+    const sinhMag = A < FIX_ONE ? fixedToDec(fixedSinhSmall(A)) : fixedToDec((m - inv) / 2n, k);
+    const cosh = fixedToDec((m + inv) / 2n, k);
+    return { sinh: X < 0n ? decNeg(sinhMag) : sinhMag, cosh };
+}
+
+function hypSine(x) {
+    if (x.exp < TRIG_TINY_EXP) {
+        return x;
+    }
+    return sinhCosh(x).sinh;
+}
+
+function hypCosine(x) {
+    return sinhCosh(x).cosh;
+}
+
+// tanh x = (1 - e^-2|x|) / (1 + e^-2|x|), or by series near 0.
+function hypTangent(x) {
+    if (x.exp < TRIG_TINY_EXP) {
+        return x;
+    }
+    const X = decToFixed(x);
+    const A = X < 0n ? -X : X;
+    let t;
+    if (A < FIX_ONE) {
+        const sh = fixedSinhSmall(A);
+        // sinh / cosh, with cosh = sqrt(1 + sinh^2)
+        t = fixedDiv(sh, fixedSqrt(FIX_ONE + fixedMul(sh, sh)));
+    } else if (A > 60n * FIX_ONE) {
+        t = FIX_ONE; // 1 - 2e^-120 is 1 to 50 places
+    } else {
+        const { m, k } = expParts(2n * A); // e^2|x|
+        const e = fixedDiv(FIX_ONE, m) / 10n ** BigInt(k); // e^-2|x|
+        t = fixedDiv(FIX_ONE - e, FIX_ONE + e);
+    }
+    return fixedToDec(X < 0n ? -t : t);
+}
+
+function hypArcSine(x) {
+    if (hypInputTooBig(x)) {
+        throw new CalcOverflow();
+    }
+    if (x.exp < TRIG_TINY_EXP) {
+        return x;
+    }
+    let r;
+    if (x.exp >= 10) {
+        r = fixedLn(x) + FIX_LN2; // ln 2|x|
+    } else {
+        const X = decToFixed(x);
+        const A = X < 0n ? -X : X;
+        const S = fixedSqrt(fixedMul(A, A) + FIX_ONE);
+        // atanh(x / sqrt(x^2 + 1)) avoids the cancellation in ln(1 + tiny).
+        r = 2n * A < FIX_ONE ? fixedAtanhSmall(fixedDiv(A, S)) : fixedLnOfFixed(A + S);
+    }
+    return fixedToDec(x.neg ? -r : r);
+}
+
+// acosh x = ln(x + x * sqrt(1 - 1/x^2)), one 14-digit operation at a time.
+// Real unit: 1.00000000001 gives 4.47213589999E-06, not the exact
+// 4.47213595500E-06, because x + ... loses its tail.
+function hypArcCosine(x) {
+    const inv = decDiv(ONE, x);
+    const root = squareRoot(decSub(ONE, decMul(inv, inv)));
+    return naturalLog(decAdd(x, decMul(x, root)));
+}
+
+function hypArcTangent(x) {
+    const X = decToFixed(x);
+    const A = X < 0n ? -X : X;
+    if (A >= FIX_ONE) {
+        throw new CalcOverflow();
+    }
+    if (x.exp < TRIG_TINY_EXP) {
+        return x;
+    }
+    const r =
+        2n * A <= FIX_ONE
+            ? fixedAtanhSmall(A)
+            : fixedLnOfFixed(fixedDiv(FIX_ONE + A, FIX_ONE - A)) / 2n;
+    return fixedToDec(X < 0n ? -r : r);
+}
+
+// hyp is a prefix; pressed again it cancels.
+function toggleHyp() {
+    state.hyp = !state.hyp;
+}
+
+function trigKey(fn, hypFn) {
+    return () => applyFunction(state.hyp ? hypFn : fn);
+}
+
 // Key actions and the key dispatch table.
 
 // SHIFT and MODE are cleared by the key wiring after any other key.
@@ -5621,20 +5767,20 @@ const KEY_HANDLERS = {
     "dms": {
         BASEN: { n: () => bnAddDigit(11) },
     },
-    "hyp": { BASEN: noShift(() => bnAddDigit(12)) },
+    "hyp": { ...noShift(toggleHyp), BASEN: noShift(() => bnAddDigit(12)) },
     "sin": {
-        n: () => applyFunction(sine),
-        s: () => applyFunction(arcSine),
+        n: trigKey(sine, hypSine),
+        s: trigKey(arcSine, hypArcSine),
         BASEN: { n: () => bnAddDigit(13) },
     },
     "cos": {
-        n: () => applyFunction(cosine),
-        s: () => applyFunction(arcCosine),
+        n: trigKey(cosine, hypCosine),
+        s: trigKey(arcCosine, hypArcCosine),
         BASEN: { n: () => bnAddDigit(14) },
     },
     "tan": {
-        n: () => applyFunction(tangent),
-        s: () => applyFunction(arcTangent),
+        n: trigKey(tangent, hypTangent),
+        s: trigKey(arcTangent, hypArcTangent),
         BASEN: { n: () => bnAddDigit(15) },
     },
 
@@ -5712,11 +5858,12 @@ function pressKey(name) {
 // Key wiring and power-on. Must load last.
 
 // Any other key clears the prefixes after its action has read them. A prefix
-// key leaves the others alone.
+// key leaves the others alone, so SHIFT hyp sin and hyp SHIFT sin are the
+// same. In BASE-N hyp is the digit C, not a prefix.
 const PREFIX_KEYS = new Set(["shift", "mode"]);
 
 function isPrefixKey(name) {
-    return PREFIX_KEYS.has(name);
+    return PREFIX_KEYS.has(name) || (name === "hyp" && !isBaseN());
 }
 
 function onKeyClick(name) {
@@ -5738,6 +5885,7 @@ function onKeyClick(name) {
     if (!prefix) {
         setShift(false);
         setModePending(false);
+        state.hyp = false;
     }
     render();
 }
