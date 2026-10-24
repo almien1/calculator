@@ -5914,6 +5914,44 @@ function pressKey(name) {
     }
 }
 
+// Easter egg, not on the real unit: typing 5318008 turns the calculator
+// upside down for a couple of seconds. Once per page load.
+
+const EASTER_ENTRY = "5318008";
+const EASTER_TURN_MS = 1500;
+const EASTER_HOLD_MS = 2000;
+let easterUsed = false;
+
+function checkEasterEgg() {
+    if (easterUsed || isBaseN()) {
+        return;
+    }
+    const inp = state.input;
+    if (!inp || inp.mant !== EASTER_ENTRY || inp.neg || inp.exp || inp.fracParts) {
+        return;
+    }
+    const svg = document.querySelector("#calc svg");
+    if (!svg || typeof svg.animate !== "function") {
+        return;
+    }
+    easterUsed = true;
+    const total = 2 * EASTER_TURN_MS + EASTER_HOLD_MS;
+    const turnedAt = EASTER_TURN_MS / total;
+    svg.animate(
+        [
+            { transform: "rotate(0deg)", easing: "ease-in-out" },
+            { transform: "rotate(180deg)", offset: turnedAt },
+            {
+                transform: "rotate(180deg)",
+                offset: 1 - turnedAt,
+                easing: "ease-in-out",
+            },
+            { transform: "rotate(0deg)" },
+        ],
+        { duration: total },
+    );
+}
+
 // Key wiring and power-on. Must load last.
 
 // Any other key clears the prefixes after its action has read them. A prefix
@@ -5959,6 +5997,7 @@ function onKeyClick(name, physicalShift = false) {
         state.hyp = false;
     }
     render();
+    checkEasterEgg();
 }
 
 document.querySelectorAll("#calc .key").forEach((el) => {
