@@ -3622,7 +3622,7 @@ const SEGMENT_FONT = {
     "T": "defg",
     "U": "bcdef",
     "Y": "bcdfg",
-    "^": "abfg", // raised o: binary block marker
+    "^": "abfg", // raised o: binary block marker, deg/min/sec
     "[": "adef", // for the stack error "-[ -"
     "_": "cd", // fraction mark
 };
@@ -4134,6 +4134,9 @@ const DEFAULT_STATE = Object.freeze({
     // "(" was just pressed: the display shows "C01".."C18".
     parenOpened: false,
     constShown: false, // CONST pressed again steps to the next constant
+    // deg/min/sec entry: parts entered so far and their total
+    dmsParts: 0,
+    dmsValue: ZERO,
     error: null, // a key of ERRORS
     binBlock: 0, // binary: the 8-bit block shown, 0 = least significant
 });
@@ -5625,6 +5628,60 @@ function trigKey(fn, hypFn) {
     return () => applyFunction(state.hyp ? hypFn : fn);
 }
 
+// Degrees, minutes and seconds. The key is pressed after each part, and the
+// display shows the decimal total so far. state.dmsParts counts the parts;
+// typing keys keep the entry going, any other key ends it (onKeyClick).
+
+function pressDms() {
+    const x = currentValue();
+    // A new entry takes the displayed number as the degrees, even a result.
+    // Otherwise it is the next part even if nothing new was typed.
+    if (state.dmsParts === 0) {
+        state.dmsValue = x;
+        state.dmsParts = 1;
+    } else {
+        // with the sign of the degrees
+        const part = decDiv(x, decFromInt(state.dmsParts === 1 ? 60 : 3600));
+        state.dmsValue = state.dmsValue.neg
+            ? decSub(state.dmsValue, part)
+            : decAdd(state.dmsValue, part);
+        state.dmsParts = state.dmsParts === 2 ? 0 : state.dmsParts + 1;
+    }
+    showValue(state.dmsValue);
+}
+
+// The deg/min/sec text, seconds rounded to hundredths ("14^25^36."), or
+// null if it doesn't fit; each "^" takes a cell.
+function dmsText(v) {
+    const [c, s] = decToBig(v);
+    const a = c < 0n ? -c : c;
+    // hundredths of a second, rounded
+    const scaled =
+        s >= 0
+            ? a * 360000n * 10n ** BigInt(s)
+            : (a * 360000n * 2n + 10n ** BigInt(-s)) / (2n * 10n ** BigInt(-s));
+    const deg = scaled / 360000n;
+    const min = (scaled % 360000n) / 6000n;
+    const hund = scaled % 6000n;
+    const sec =
+        `${hund / 100n}.${String(hund % 100n).padStart(2, "0")}`.replace(
+            /\.?0+$/,
+            "",
+        );
+    const secText = sec.includes(".") ? sec : `${sec}.`;
+    const text = `${c < 0n ? "-" : ""}${deg}^${min}^${secText}`;
+    return cellCount(text) <= DISPLAY_DIGITS ? text : null;
+}
+
+// SHIFT <- : display only, the value is unchanged.
+function pressToDms() {
+    const v = currentValue();
+    const text = dmsText(v);
+    if (text) {
+        showValue(v, text);
+    }
+}
+
 // Key actions and the key dispatch table.
 
 // SHIFT and MODE are cleared by the key wiring after any other key.
@@ -5765,6 +5822,8 @@ const KEY_HANDLERS = {
         BASEN: { n: () => bnAddDigit(10) },
     },
     "dms": {
+        n: pressDms,
+        s: pressToDms,
         BASEN: { n: () => bnAddDigit(11) },
     },
     "hyp": { ...noShift(toggleHyp), BASEN: noShift(() => bnAddDigit(12)) },
@@ -5862,6 +5921,9 @@ function pressKey(name) {
 // same. In BASE-N hyp is the digit C, not a prefix.
 const PREFIX_KEYS = new Set(["shift", "mode"]);
 
+// Keys that carry on a deg/min/sec entry; anything else ends it.
+const DMS_ENTRY_KEYS = new Set([..."0123456789", "dot", "neg", "arrow", "exp", "dms"]);
+
 function isPrefixKey(name) {
     return PREFIX_KEYS.has(name) || (name === "hyp" && !isBaseN());
 }
@@ -5887,6 +5949,9 @@ function onKeyClick(name, physicalShift = false) {
     const prefix = isPrefixKey(name);
     if (name !== "const" && !prefix) {
         state.constShown = false;
+    }
+    if (!prefix && !DMS_ENTRY_KEYS.has(name)) {
+        state.dmsParts = 0;
     }
     if (!prefix) {
         setShift(false);
