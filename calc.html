@@ -4497,6 +4497,8 @@ const MAX_PARENS_PER_LEVEL = 3;
 // The manual doesn't place the logic operations; this is the order later
 // Casio models give. Precedences must be above 0, which closeParen uses.
 const OPERATORS = {
+    "pow": { prec: 5, fn: power },
+    "root": { prec: 5, fn: root },
     "*": { prec: 4, fn: decMul },
     "/": { prec: 4, fn: decDiv },
     "+": { prec: 3, fn: decAdd },
@@ -5354,9 +5356,9 @@ function fixedAsin(X) {
     return fixedAtan(fixedDiv(X, fixedSqrt(FIX_ONE - fixedMul(X, X))));
 }
 
-// Single-input functions such as 1/x, sin and x!. A function replaces the
-// displayed number with fn(x) as a finished value and leaves anything
-// pending alone.
+// Single-input functions such as 1/x, sin and x!, and the two-operand x^y
+// and x^(1/y) that OPERATORS calls. A function replaces the displayed
+// number with fn(x) as a finished value and leaves anything pending alone.
 // Domain errors throw CalcOverflow.
 
 const ONE = decFromInt(1);
@@ -5734,6 +5736,88 @@ function pressToDms() {
     }
 }
 
+// Powers and roots, two-operand operations (OPERATORS)
+
+// A whole number with trailing zeros is even.
+function decIsOddInt(v) {
+    return (
+        decIsInt(v) &&
+        !decIsZero(v) &&
+        v.digits.length === v.exp + 1 &&
+        Number(v.digits.at(-1)) % 2 === 1
+    );
+}
+
+// |x|^(c * 10^s / d) for x != 0, as e^(ln|x| * c * 10^s / d) in 45-place
+// fixed point, so whole powers come out exact.
+function absPower(x, c, s, d) {
+    let t = fixedLn(x) * c;
+    if (s >= 0) {
+        t *= 10n ** BigInt(s);
+    } else {
+        t /= 10n ** BigInt(-s);
+    }
+    return expToDec(t / d);
+}
+
+// The sign of x^p for x < 0. The manual (p. 13) allows a whole p or
+// 1/(2n+1); anything else is "-E-". 1/p is taken at 14 digits.
+function negativeBaseSign(p) {
+    if (decIsInt(p)) {
+        return decIsOddInt(p) ? -1 : 1;
+    }
+    if (decIsOddInt(decDiv(ONE, p))) {
+        return -1;
+    }
+    throw new CalcOverflow();
+}
+
+// x^y. Always a decimal, even from fractions.
+function power(x, y) {
+    if (decIsZero(x)) {
+        if (y.neg || decIsZero(y)) {
+            throw new CalcOverflow();
+        }
+        return ZERO;
+    }
+    const sign = x.neg ? negativeBaseSign(y) : 1;
+    const [c, s] = decToBig(y);
+    const r = absPower(x, c, s, 1n);
+    return sign < 0 ? decNeg(r) : r;
+}
+
+// x^(1/y), the y-th root. ln|x| is divided by y itself, not multiplied by
+// a 14-digit 1/y.
+function root(x, y) {
+    if (decIsZero(y)) {
+        throw new CalcOverflow();
+    }
+    if (decIsZero(x)) {
+        if (y.neg) {
+            throw new CalcOverflow();
+        }
+        return ZERO;
+    }
+    let sign = 1;
+    if (x.neg) {
+        if (decIsOddInt(y)) {
+            sign = -1;
+        } else {
+            const n = decDiv(ONE, y);
+            if (!decIsInt(n)) {
+                throw new CalcOverflow();
+            }
+            if (decIsOddInt(n)) {
+                sign = -1;
+            }
+        }
+    }
+    const [c, s] = decToBig(y);
+    // ln|x| / (c * 10^s) = ln|x| * 10^-s / c
+    const r = c < 0n ? absPower(x, -1n, -s, -c) : absPower(x, 1n, -s, c);
+    return sign < 0 ? decNeg(r) : r;
+}
+
 // Key actions and the key dispatch table.
 
 // SHIFT and MODE are cleared by the key wiring after any other key.
@@ -5808,7 +5892,8 @@ function memorySubtract() {
 // by settings.calcMode, else the entry itself.
 //
 // An action is a function; null or a missing action does nothing (SHIFT
-// MODE + digit, SHIFT CONST, most SHIFT keys in BASE-N ...).
+// MODE + digit, SHIFT CONST, most SHIFT keys in BASE-N ...). A layer must
+// still be given when it has to hide the entry's own actions (SILENT).
 //
 // Real unit: keys without a yellow label ignore SHIFT (noShift), so SHIFT
 // Min is just Min.
@@ -5827,6 +5912,8 @@ function digitKey(d) {
 function noShift(action) {
     return { n: action, s: action };
 }
+
+const SILENT = Object.freeze({ n: null, s: null });
 
 const KEY_HANDLERS = {
     // Upper keypad, row 1
@@ -5865,6 +5952,11 @@ const KEY_HANDLERS = {
         n: () => applyFunction(naturalLog),
         s: () => applyFunction(naturalExp),
         BASEN: { n: () => pressOperator("xnor") },
+    },
+    "pow": {
+        n: () => pressOperator("pow"),
+        s: () => pressOperator("root"),
+        BASEN: SILENT,
     },
 
     // Upper keypad, row 3: the hex digits A-F in BASE-N
