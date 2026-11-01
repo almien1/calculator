@@ -4499,6 +4499,8 @@ const MAX_PARENS_PER_LEVEL = 3;
 const OPERATORS = {
     "pow": { prec: 5, fn: power },
     "root": { prec: 5, fn: root },
+    "npr": { prec: 5, fn: permutations },
+    "ncr": { prec: 5, fn: combinations },
     "*": { prec: 4, fn: decMul },
     "/": { prec: 4, fn: decDiv },
     "+": { prec: 3, fn: decAdd },
@@ -5356,8 +5358,8 @@ function fixedAsin(X) {
     return fixedAtan(fixedDiv(X, fixedSqrt(FIX_ONE - fixedMul(X, X))));
 }
 
-// Single-input functions such as 1/x, sin and x!, and the two-operand x^y
-// and x^(1/y) that OPERATORS calls. A function replaces the displayed
+// Single-input functions such as 1/x, sin and x!, and the two-operand x^y,
+// x^(1/y), nPr and nCr that OPERATORS calls. A function replaces the displayed
 // number with fn(x) as a finished value and leaves anything pending alone.
 // Domain errors throw CalcOverflow.
 
@@ -5818,6 +5820,43 @@ function root(x, y) {
     return sign < 0 ? decNeg(r) : r;
 }
 
+// Permutations and combinations, also two-operand operations
+
+const NPR_MAX_N = 10n ** 10n; // manual p. 14
+
+// Whole numbers with 0 <= r <= n < 1E10, else "-E-".
+function permutationArgs(n, r) {
+    if (n.neg || r.neg || !decIsInt(n) || !decIsInt(r)) {
+        throw new CalcOverflow();
+    }
+    const [nc, ns] = decToBig(n);
+    const [rc, rs] = decToBig(r);
+    const N = nc * 10n ** BigInt(ns);
+    const R = rc * 10n ** BigInt(rs);
+    if (N >= NPR_MAX_N || R > N) {
+        throw new CalcOverflow();
+    }
+    return [N, R];
+}
+
+// nPr = n * (n - 1) * ... * (n - r + 1), cut at each step like x!. Past a
+// few hundred factors the product passes 1E100 and throws.
+function permutations(n, r) {
+    const [N, R] = permutationArgs(n, r);
+    let p = ONE;
+    for (let k = N; k > N - R; k--) {
+        p = decMul(p, decFromBig(k, 0));
+    }
+    return p;
+}
+
+// nCr = nPr / r!, so it overflows whenever nPr does, as the manual warns.
+// Real unit: there is no min(r, n - r) shortcut, so 100 nCr 98 is "-E-".
+function combinations(n, r) {
+    const [, R] = permutationArgs(n, r);
+    return decDiv(permutations(n, r), factorial(decFromBig(R, 0)));
+}
+
 // Key actions and the key dispatch table.
 
 // SHIFT and MODE are cleared by the key wiring after any other key.
@@ -6025,10 +6064,12 @@ const KEY_HANDLERS = {
     // Real unit: SHIFT x and SHIFT / do nothing in BASE-N.
     "mul": {
         n: () => pressOperator("*"),
+        s: () => pressOperator("npr"),
         BASEN: { n: () => pressOperator("*"), s: null },
     },
     "div": {
         n: () => pressOperator("/"),
+        s: () => pressOperator("ncr"),
         BASEN: { n: () => pressOperator("/"), s: null },
     },
     // Real unit: SHIFT + and SHIFT - do nothing in BASE-N.
