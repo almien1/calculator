@@ -4113,8 +4113,12 @@ function isBaseN() {
     return settings.calcMode === "BASEN";
 }
 
+// K holds K1..K6 (index 0 unused) as a frozen array, replaced on every
+// change. In LR and SD the same six memories hold the statistics sums.
+const K_COUNT = 6;
 const DEFAULT_MEMORIES = Object.freeze({
     M: ZERO,
+    K: Object.freeze(Array(K_COUNT + 1).fill(ZERO)),
     lastConstant: 0, // 0 = none yet
 });
 
@@ -4146,9 +4150,17 @@ const DEFAULT_STATE = Object.freeze({
     dmsValue: ZERO,
     error: null, // a key of ERRORS
     binBlock: 0, // binary: the 8-bit block shown, 0 = least significant
+    // Kin and Kout wait for one more key: "in" or "out".
+    kPrefix: null,
+    // LR: the x entered with x_D,y_D, kept for the next DATA or DEL.
+    lrX: null,
 });
 
 const state = { ...DEFAULT_STATE };
+
+function setK(k, v) {
+    memories.K = Object.freeze(memories.K.map((old, i) => (i === k ? v : old)));
+}
 
 function setMemory(v) {
     memories.M = v;
@@ -5857,6 +5869,177 @@ function combinations(n, r) {
     return decDiv(permutations(n, r), factorial(decFromBig(R, 0)));
 }
 
+// K memories (Kin, Kout, KAC) and the statistics modes LR and SD (manual
+// section 12). The statistics are only six sums, kept in K1..K6:
+//   K1 sum x^2   K2 sum x   K3 n   K4 sum y^2   K5 sum y   K6 sum xy
+// so Kout 1-6 recall them and SHIFT KAC clears them. DATA adds to the sums
+// and DEL subtracts, and the results use the manual's formulas, each step
+// cut to 14 digits as usual. That reproduces the manual's read-outs.
+
+// Kin and Kout wait for a memory number in state.kPrefix.
+function setKPrefix(which) {
+    state.kPrefix = which;
+}
+
+// The digit after the prefix. Kin k stores the display in Kk and Kout k
+// recalls it; neither finishes a pending sum. 0 and 7-9 do nothing.
+function kCommand(d) {
+    if (d < 1 || d > K_COUNT) {
+        return;
+    }
+    const p = state.kPrefix;
+    if (p === "in") {
+        setK(d, currentValue());
+        finishNumber();
+    } else {
+        showValue(memories.K[d]);
+    }
+}
+
+// SHIFT AC (KAC). Leaving the display alone is a guess.
+function clearKMemories() {
+    memories.K = DEFAULT_MEMORIES.K;
+}
+
+// MODE 2 / MODE 3. The data and anything pending are kept (a guess, like
+// BASE-N), but an unfinished x_D,y_D pair is dropped.
+function enterStatMode(mode) {
+    settings.calcMode = mode;
+    state.lrX = null;
+}
+
+// DATA (M+, sign 1) and DEL (SHIFT M+, sign -1).
+// SD: the displayed number. "x * k DATA" enters it k times, using up the
+// pending "* k". Pressed again it enters the same number again.
+// LR: the pair of the x from x_D,y_D, which is kept, and the displayed y.
+function statData(sign) {
+    const st = state.stack;
+    const top = st[0];
+    let v = currentValue();
+    let count = ONE;
+    if (st.length === 1 && top.op === "*" && top.parens === 0) {
+        if (!state.awaitingOperand) {
+            count = v; // "x * k": k is on the display
+        }
+        v = top.value;
+    }
+    if (sign < 0) {
+        count = decNeg(count);
+    }
+    const K = [...memories.K];
+    const add = (i, term) => {
+        K[i] = decAdd(K[i], decMul(term, count));
+    };
+    if (settings.calcMode === "SD") {
+        add(1, decMul(v, v));
+        add(2, v);
+        add(3, ONE);
+    } else {
+        const x = state.lrX ?? ZERO;
+        add(1, decMul(x, x));
+        add(2, x);
+        add(3, ONE);
+        add(4, decMul(v, v));
+        add(5, v);
+        add(6, decMul(x, v));
+    }
+    memories.K = Object.freeze(K);
+    state.stack = Object.freeze([]);
+    showValue(settleValue(v));
+}
+
+// x_D,y_D ([( in LR) takes the display as the x of the next pair.
+function pressXdYd() {
+    state.lrX = currentValue();
+    finishNumber();
+}
+
+// Statistics
+
+// The sums for x (K1, K2) or y (K4, K5), and n (K3).
+function statSums(axis) {
+    const K = memories.K;
+    return axis === "y" ? { sq: K[4], sum: K[5], n: K[3] } : { sq: K[1], sum: K[2], n: K[3] };
+}
+
+// Mean: sum x / n.
+function statMean(axis) {
+    const { sum, n } = statSums(axis);
+    return decDiv(sum, n);
+}
+
+// sum x^2 - (sum x)^2 / n, which is under the root in both standard
+// deviations.
+function statSpread(axis) {
+    const { sq, sum, n } = statSums(axis);
+    return decSub(sq, decDiv(decMul(sum, sum), n));
+}
+
+function statStdDevN(axis) {
+    return squareRoot(decDiv(statSpread(axis), statSums(axis).n));
+}
+
+function statStdDevNMinus1(axis) {
+    return squareRoot(decDiv(statSpread(axis), decSub(statSums(axis).n, ONE)));
+}
+
+// n * sum xy - sum x * sum y, n * sum x^2 - (sum x)^2 and the same for y:
+// the parts of B and r.
+function regressionParts() {
+    const [, sxx, sx, n, syy, sy, sxy] = memories.K;
+    return {
+        sxy: decSub(decMul(n, sxy), decMul(sx, sy)),
+        sxx: decSub(decMul(n, sxx), decMul(sx, sx)),
+        syy: decSub(decMul(n, syy), decMul(sy, sy)),
+    };
+}
+
+function regressionB() {
+    const p = regressionParts();
+    return decDiv(p.sxy, p.sxx);
+}
+
+function regressionA() {
+    const [, , sx, n, , sy] = memories.K;
+    return decDiv(decSub(sy, decMul(regressionB(), sx)), n);
+}
+
+function regressionR() {
+    const p = regressionParts();
+    return decDiv(p.sxy, squareRoot(decMul(p.sxx, p.syy)));
+}
+
+// Estimated y ()] in LR) = A + B * x.
+function estimateY(x) {
+    return decAdd(regressionA(), decMul(regressionB(), x));
+}
+
+// Estimated x (SHIFT )] in LR) = (y - A) / B.
+function estimateX(y) {
+    return decDiv(decSub(y, regressionA()), regressionB());
+}
+
+// SHIFT 1-9 in LR and SHIFT 1-3 in SD show the statistics.
+const STAT_RESULTS = {
+    1: () => statMean("x"),
+    2: () => statStdDevN("x"),
+    3: () => statStdDevNMinus1("x"),
+    4: () => statMean("y"),
+    5: () => statStdDevN("y"),
+    6: () => statStdDevNMinus1("y"),
+    7: regressionA,
+    8: regressionB,
+    9: regressionR,
+};
+
+// No action for SHIFT 4-9 in SD.
+function statResultKey(d, mode) {
+    if (!STAT_RESULTS[d] || (mode === "SD" && d > 3)) {
+        return undefined;
+    }
+    return () => showValue(STAT_RESULTS[d]());
+}
+
 // Key actions and the key dispatch table.
 
 // SHIFT and MODE are cleared by the key wiring after any other key.
@@ -5880,12 +6063,8 @@ const MODE_COMMANDS = {
         settings.calcMode = "COMP";
     },
     1: enterBaseN,
-    2: () => {
-        settings.calcMode = "LR";
-    },
-    3: () => {
-        settings.calcMode = "SD";
-    },
+    2: () => enterStatMode("LR"),
+    3: () => enterStatMode("SD"),
     4: () => setAngleUnit("D"),
     5: () => setAngleUnit("R"),
     6: () => setAngleUnit("G"),
@@ -5926,8 +6105,9 @@ function memorySubtract() {
 }
 
 // Key dispatch. The SVG id of each key is "key-<name>", and each entry is
-// { n, s, MODE?, BASEN? }. n and s are the actions without and with SHIFT.
-// pressKey picks a layer: MODE while MODE is pending, then the layer named
+// { n, s, MODE?, K?, BASEN?, LR?, SD? }. n and s are the actions without
+// and with SHIFT. pressKey picks a layer: MODE while MODE is pending, K
+// after Kin / Kout, then the layer named
 // by settings.calcMode, else the entry itself.
 //
 // An action is a function; null or a missing action does nothing (SHIFT
@@ -5945,6 +6125,13 @@ function digitKey(d) {
         n: () => typeDigit(d),
         BASEN: noShift(() => bnAddDigit(d)),
         MODE: { n: () => runModeCommand(d) },
+        K: noShift(() => kCommand(d)),
+        ...(d >= 1
+            ? {
+                  LR: { n: () => typeDigit(d), s: statResultKey(d, "LR") },
+                  SD: { n: () => typeDigit(d), s: statResultKey(d, "SD") },
+              }
+            : {}),
     };
 }
 
@@ -5957,6 +6144,8 @@ const SILENT = Object.freeze({ n: null, s: null });
 const KEY_HANDLERS = {
     // Upper keypad, row 1
     "shift": { n: toggleShift, s: toggleShift },
+    "kin": noShift(() => setKPrefix("in")),
+    "kout": noShift(() => setKPrefix("out")),
     // DEC, BIN in BASE-N
     "eng": {
         BASEN: { n: () => setBase("d"), s: () => setBase("b") },
@@ -6033,8 +6222,15 @@ const KEY_HANDLERS = {
         BASEN: { n: bnNegate },
     },
     "arrow": { ...noShift(typeBackspace), BASEN: noShift(bnBackspace) },
-    "lparen": noShift(pressLParen),
-    "rparen": { n: pressRParen },
+    "lparen": { ...noShift(pressLParen), LR: noShift(pressXdYd) },
+    // SHIFT )] is only used in LR
+    "rparen": {
+        n: pressRParen,
+        LR: {
+            n: () => applyFunction(estimateY),
+            s: () => applyFunction(estimateX),
+        },
+    },
     "min": noShift(memoryStore),
     "mr": noShift(memoryRecall),
 
@@ -6060,7 +6256,7 @@ const KEY_HANDLERS = {
     },
     "exp": { ...noShift(expStart), BASEN: noShift(null) },
     "c": noShift(clearEntry),
-    "ac": { n: resetAll },
+    "ac": { n: resetAll, s: clearKMemories },
     // Real unit: SHIFT x and SHIFT / do nothing in BASE-N.
     "mul": {
         n: () => pressOperator("*"),
@@ -6082,13 +6278,22 @@ const KEY_HANDLERS = {
         BASEN: { n: () => pressOperator("-"), s: null },
     },
     "eq": { n: pressEquals },
-    // M+, M-
-    "mplus": { n: memoryAdd, s: memorySubtract },
+    // M+, M-; DATA, DEL in LR and SD
+    "mplus": {
+        n: memoryAdd,
+        s: memorySubtract,
+        LR: { n: () => statData(1), s: () => statData(-1) },
+        SD: { n: () => statData(1), s: () => statData(-1) },
+    },
 };
 
 function pressKey(name) {
     const entry = KEY_HANDLERS[name];
-    const layer = (state.mode && entry.MODE) || entry[settings.calcMode] || entry;
+    const layer =
+        (state.mode && entry.MODE) ||
+        (state.kPrefix && entry.K) ||
+        entry[settings.calcMode] ||
+        entry;
     const action = state.shift ? layer.s : layer.n;
     if (action) {
         action();
@@ -6142,7 +6347,7 @@ function checkEasterEgg() {
 // Any other key clears the prefixes after its action has read them. A prefix
 // key leaves the others alone, so SHIFT hyp sin and hyp SHIFT sin are the
 // same. In BASE-N hyp is the digit C, not a prefix.
-const PREFIX_KEYS = new Set(["shift", "mode"]);
+const PREFIX_KEYS = new Set(["shift", "mode", "kin", "kout"]);
 
 // Keys that carry on a deg/min/sec entry; anything else ends it.
 const DMS_ENTRY_KEYS = new Set([..."0123456789", "dot", "neg", "arrow", "exp", "dms"]);
@@ -6161,6 +6366,9 @@ function onKeyClick(name, physicalShift = false) {
     if (physicalShift && name !== "shift" && !state.error) {
         setShift(true);
     }
+    // Kin/Kout wait for one key. Remember which was waiting so a key that
+    // has just set one again doesn't clear it.
+    const kWaiting = state.kPrefix;
     try {
         pressKey(name);
     } catch (e) {
@@ -6180,6 +6388,9 @@ function onKeyClick(name, physicalShift = false) {
         setShift(false);
         setModePending(false);
         state.hyp = false;
+        if (state.kPrefix === kWaiting) {
+            state.kPrefix = null;
+        }
     }
     render();
     checkEasterEgg();
