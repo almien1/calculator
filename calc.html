@@ -5912,12 +5912,15 @@ function enterStatMode(mode) {
 // SD: the displayed number. "x * k DATA" enters it k times, using up the
 // pending "* k". Pressed again it enters the same number again.
 // LR: the pair of the x from x_D,y_D, which is kept, and the displayed y.
+// With anything else pending only n changes, by one, and then "-E-" is
+// shown. Real unit: 5 DATA 2 + 3 DATA AC leaves n = 2 and sum x = 5.
 function statData(sign) {
     const st = state.stack;
     const top = st[0];
     let v = currentValue();
     let count = ONE;
-    if (st.length === 1 && top.op === "*" && top.parens === 0) {
+    const pendingError = st.length > 0 && !(st.length === 1 && top.op === "*" && top.parens === 0);
+    if (st.length > 0 && !pendingError) {
         if (!state.awaitingOperand) {
             count = v; // "x * k": k is on the display
         }
@@ -5927,6 +5930,11 @@ function statData(sign) {
         count = decNeg(count);
     }
     const K = [...memories.K];
+    if (pendingError) {
+        K[3] = decAdd(K[3], count);
+        memories.K = Object.freeze(K);
+        throw new CalcOverflow();
+    }
     const add = (i, term) => {
         K[i] = decAdd(K[i], decMul(term, count));
     };
@@ -5969,10 +5977,12 @@ function statMean(axis) {
 }
 
 // sum x^2 - (sum x)^2 / n, which is under the root in both standard
-// deviations.
+// deviations. Real unit: when cutting leaves it slightly below 0 for equal
+// data it is taken as 0, so 2/3 entered three times gives a deviation of 0.
 function statSpread(axis) {
     const { sq, sum, n } = statSums(axis);
-    return decSub(sq, decDiv(decMul(sum, sum), n));
+    const s = decSub(sq, decDiv(decMul(sum, sum), n));
+    return s.neg ? ZERO : s;
 }
 
 function statStdDevN(axis) {
