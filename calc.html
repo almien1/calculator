@@ -4140,6 +4140,7 @@ const DEFAULT_STATE = Object.freeze({
     input: null,
 
     stack: Object.freeze([]), // see frame
+    kConst: null, // { op, value } after an operator is pressed twice
     // An operator was just pressed and the display shows its left operand.
     awaitingOperand: false,
     // "(" was just pressed: the display shows "C01".."C18".
@@ -4191,6 +4192,7 @@ function render() {
     setLcdIcon("S", state.shift);
     setLcdIcon("M", state.mode);
     setLcdIcon("MEM", !decIsZero(memories.M));
+    setLcdIcon("K", state.kConst !== null);
     setLcdIcon("HYP", state.hyp);
     setLcdIcon("BASEN", isBaseN());
     setLcdIcon("LR", settings.calcMode === "LR");
@@ -4523,6 +4525,22 @@ const OPERATORS = {
     "xnor": { prec: 1, fn: bnLogic((a, b) => ~(a ^ b)) },
 };
 
+// Pressed twice ("2.3 + +"), these keep the pending operation as the K
+// constant. Each "=" then works out x op K, except for *, where it is K * x.
+// nPr and nCr aren't in the manual's list and just replace the operator.
+const K_CONSTANT_OPS = {
+    "+": true,
+    "-": true,
+    "*": true,
+    "/": true,
+    "pow": true,
+    "root": true,
+    "and": true,
+    "or": true,
+    "xor": true,
+    "xnor": true,
+};
+
 // Worked out exactly on fractions (fracOp).
 const FRACTION_OPS = { "+": true, "-": true, "*": true, "/": true };
 
@@ -4601,6 +4619,11 @@ function closeParen(st, x) {
 function pressOperator(op) {
     const st = [...state.stack];
     const top = st[st.length - 1];
+    if (state.awaitingOperand && top && top.op === op && op in K_CONSTANT_OPS) {
+        setKConstant(st, top);
+        return;
+    }
+    state.kConst = null;
     let x = currentValue();
     if (state.awaitingOperand && top && top.op !== null) {
         st.pop();
@@ -4621,6 +4644,27 @@ function pressOperator(op) {
     state.stack = st;
     showValue(x);
     state.awaitingOperand = true;
+}
+
+// The same operator twice: the pending operation on top of st leaves the
+// stack and becomes the K constant. Its brackets stay open, and its operand
+// is shown as a finished value.
+function setKConstant(st, top) {
+    st.pop();
+    if (top.parens > 0) {
+        st.push(frame(top.parens));
+    }
+    state.stack = st;
+    state.kConst = Object.freeze({ op: top.op, value: top.value });
+    showValue(top.value);
+}
+
+function applyKConstant(x) {
+    const k = state.kConst;
+    if (!k) {
+        return x;
+    }
+    return k.op === "*" ? applyOp(k.value, k.op, x) : applyOp(x, k.op, k.value);
 }
 
 // The display is dropped and shows "C01".."C18" until a number is entered.
@@ -4647,10 +4691,11 @@ function pressRParen() {
     showValue(x);
 }
 
-// M+ comes through here too.
+// A K constant is applied to the operand first, in place of the operation
+// it came from, and stays set. M+ comes through here too.
 function pressEquals() {
     const st = [...state.stack];
-    let x = takeOperand(st);
+    let x = applyKConstant(takeOperand(st));
     while (st.length) {
         x = closeParen(st, x);
     }
