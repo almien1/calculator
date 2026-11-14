@@ -3665,10 +3665,18 @@ function setDigit(field, pos, ch, dot = false, sep = false) {
     }
 }
 
+function markSeparators(cells) {
+    const dot = cells.findIndex((c) => c.dot);
+    const intEnd = dot < 0 ? cells.length - 1 : dot;
+    for (let i = intEnd - 3; i >= 0; i -= 3) {
+        cells[i].sep = true;
+    }
+}
+
 // Right-aligns text in field "m" or "e". A "." lights the decimal point of
 // the character before it. A leading "-" uses the cell left of the number,
 // or the far-left minus when all 12 cells are full.
-function showField(field, text) {
+function showField(field, text, separators = false) {
     let s = String(text);
     const neg = s.startsWith("-");
     if (neg) {
@@ -3689,6 +3697,9 @@ function showField(field, text) {
     const n = LCD_DIGITS[field];
     if (cells.length > n) {
         throw new Error(`"${text}" does not fit in ${n} digits`);
+    }
+    if (separators && field === "m") {
+        markSeparators(cells);
     }
     let useNegSign = neg;
     if (neg && field === "m" && cells.length < n) {
@@ -3873,6 +3884,54 @@ let rng = makeRng(freshSeed());
 
 function randomUnit() {
     return rng();
+}
+
+// |d| rounded half up to places decimals, as a count of 10^-places.
+function roundToPlaces(d, places) {
+    let [coef, scale] = decToBig(d);
+    if (coef < 0n) {
+        coef = -coef;
+    }
+    const shift = scale + places;
+    if (shift >= 0) {
+        return coef * 10n ** BigInt(shift);
+    }
+    const unit = 10n ** BigInt(-shift);
+    return (coef + unit / 2n) / unit;
+}
+
+// Rounded half up to places significant digits (SHIFT RND).
+function roundSignificant(d, places) {
+    if (d.digits.length <= places) {
+        return d;
+    }
+    const [coef, scale] = decToBig(d);
+    const unit = 10n ** BigInt(d.digits.length - places);
+    const mag = (coef < 0n ? -coef : coef) + unit / 2n;
+    const r = mag / unit;
+    return decFromBig(coef < 0n ? -r : r, scale + d.digits.length - places);
+}
+
+// FIX n (MODE 7 n). Always shows all n decimals, dropping any that don't
+// fit the 12 cells. From 1E12 up FIX is ignored and NORM 1 is used.
+// Real unit: a negative that rounds to zero loses its sign.
+function formatFix(d, places) {
+    if (d.exp < DISPLAY_DIGITS) {
+        for (let dp = Math.min(places, DISPLAY_DIGITS - Math.max(1, d.exp + 1)); dp >= 0; dp--) {
+            const r = roundToPlaces(d, dp);
+            const s = r.toString().padStart(dp + 1, "0");
+            const ip = s.slice(0, s.length - dp);
+            if (ip.length > DISPLAY_DIGITS) {
+                break; // rounded up to 1E12
+            }
+            if (ip.length + dp > DISPLAY_DIGITS) {
+                continue; // 99.995 -> 100.00
+            }
+            const sign = d.neg && r !== 0n ? "-" : "";
+            return { main: `${sign}${ip}.${s.slice(ip.length)}`, exp: null };
+        }
+    }
+    return formatValue(d);
 }
 
 // The 12 shown digits of a non-zero value, rounded half up, without
@@ -4105,6 +4164,9 @@ const DEFAULT_SETTINGS = Object.freeze({
     base: "d",
     // Real unit: only power-on resets the angle unit, not AC.
     angleUnit: "D",
+    separators: true,
+    // FIX decimal places 0-9, or null.
+    fix: null,
 });
 
 const settings = { ...DEFAULT_SETTINGS };
@@ -4151,8 +4213,10 @@ const DEFAULT_STATE = Object.freeze({
     dmsValue: ZERO,
     error: null, // a key of ERRORS
     binBlock: 0, // binary: the 8-bit block shown, 0 = least significant
-    // Kin and Kout wait for one more key: "in" or "out".
+    // Keys waiting for one more key: "in" or "out" for Kin and Kout,
+    // "FIX" after MODE 7.
     kPrefix: null,
+    formatPending: null,
     // LR: the x entered with x_D,y_D, kept for the next DATA or DEL.
     lrX: null,
 });
@@ -4198,6 +4262,7 @@ function render() {
     setLcdIcon("LR", settings.calcMode === "LR");
     setLcdIcon("SD", settings.calcMode === "SD");
     ANGLE_UNITS.forEach((u) => setLcdIcon(u, u === settings.angleUnit));
+    setLcdIcon("FIX", settings.fix !== null && !isBaseN());
     renderDigits();
 }
 
@@ -4226,11 +4291,22 @@ function renderDigits() {
     const { main, exp } = state.input
         ? inputText(state.input)
         : valueText(state.value, state.valueText);
-    showField("m", main);
+    showField("m", main, useSeparators(main, exp));
     showField("e", exp);
 }
 
-// { main, exp } for a finished value, exp "" when not shown.
+// Only plain numbers with no exponent get separators: not fractions,
+// deg/min/sec, BASE-N or "C01".
+function useSeparators(main, exp) {
+    return settings.separators && exp === "" && /^-?\d+\.?\d*$/.test(main);
+}
+
+function toggleSeparators() {
+    settings.separators = !settings.separators;
+}
+
+// { main, exp } for a finished value, exp "" when not shown. FIX doesn't
+// apply to fractions or fixed texts (RAN#, deg/min/sec).
 function valueText(v, text) {
     if (text) {
         return { main: text, exp: "" };
@@ -4238,8 +4314,28 @@ function valueText(v, text) {
     if (v.frac && v.frac.view !== "decimal") {
         return { main: `${fracText(v)}.`, exp: "" };
     }
-    const f = formatValue(v);
+    const f = settings.fix !== null ? formatFix(v, settings.fix) : formatValue(v);
     return { main: f.main, exp: f.exp ?? "" };
+}
+
+// SHIFT RND (SHIFT 0) drops the guard digits: FIX keeps the value shown,
+// NORM rounds to 12 significant digits. That is 12 digits, not the cut
+// "0.666..." form, so 2 / 3 = SHIFT RND * 3 = gives 2.
+// A fraction is left alone; RAN# and deg/min/sec become plain values.
+function pressRnd() {
+    const v = currentValue();
+    if (v.frac && v.frac.view !== "decimal") {
+        return;
+    }
+    if (settings.fix !== null) {
+        const { main, exp } = valueText(v, null);
+        if (!exp) {
+            const neg = main.startsWith("-");
+            showValue(decFromText(neg, neg ? main.slice(1) : main));
+            return;
+        }
+    }
+    showValue(roundSignificant(v, DISPLAY_DIGITS));
 }
 
 // Typed or finished, including an exponent being typed.
@@ -4265,6 +4361,19 @@ function showValue(v, text = null) {
     state.input = null;
     state.awaitingOperand = false;
     state.parenOpened = false;
+}
+
+function setFix(places) {
+    settings.fix = places;
+    // finish a typed number so it shows in the new format
+    if (state.input && !state.input.fracParts) {
+        showValue(currentValue());
+    }
+}
+
+// MODE 9 cancels FIX.
+function setNorm() {
+    settings.fix = null;
 }
 
 function setAngleUnit(unit) {
@@ -6112,7 +6221,7 @@ function toggleMode() {
     setModePending(!state.mode);
 }
 
-// MODE + digit.
+// MODE + digit. 7 waits for one more digit, the places.
 const MODE_COMMANDS = {
     0: () => {
         settings.calcMode = "COMP";
@@ -6123,6 +6232,10 @@ const MODE_COMMANDS = {
     4: () => setAngleUnit("D"),
     5: () => setAngleUnit("R"),
     6: () => setAngleUnit("G"),
+    7: () => {
+        state.formatPending = "FIX";
+    },
+    9: setNorm,
 };
 
 function runModeCommand(d) {
@@ -6160,9 +6273,9 @@ function memorySubtract() {
 }
 
 // Key dispatch. The SVG id of each key is "key-<name>", and each entry is
-// { n, s, MODE?, K?, BASEN?, LR?, SD? }. n and s are the actions without
-// and with SHIFT. pressKey picks a layer: MODE while MODE is pending, K
-// after Kin / Kout, then the layer named
+// { n, s, MODE?, PLACES?, K?, BASEN?, LR?, SD? }. n and s are the
+// actions without and with SHIFT. pressKey picks a layer: MODE while MODE is
+// pending, PLACES after MODE 7 / 8, K after Kin / Kout, then the layer named
 // by settings.calcMode, else the entry itself.
 //
 // An action is a function; null or a missing action does nothing (SHIFT
@@ -6178,9 +6291,11 @@ function memorySubtract() {
 function digitKey(d) {
     return {
         n: () => typeDigit(d),
+        ...(d === 0 ? { s: pressRnd } : {}),
         BASEN: noShift(() => bnAddDigit(d)),
         MODE: { n: () => runModeCommand(d) },
         K: noShift(() => kCommand(d)),
+        PLACES: noShift(() => setFix(d)),
         ...(d >= 1
             ? {
                   LR: { n: () => typeDigit(d), s: statResultKey(d, "LR") },
@@ -6300,13 +6415,14 @@ const KEY_HANDLERS = {
     "7": digitKey(7),
     "8": digitKey(8),
     "9": digitKey(9),
-    // ".", RAN#; BLOCK in BASE-N.
+    // ".", RAN#; BLOCK in BASE-N. SHIFT MODE . turns the separators on and off.
     "dot": {
         n: typeDot,
         s: randomNumber,
         BASEN: { n: nextBinBlock, s: prevBinBlock },
         MODE: {
             n: () => (isBaseN() ? nextBinBlock() : typeDot()),
+            s: toggleSeparators,
         },
     },
     "exp": { ...noShift(expStart), BASEN: noShift(null) },
@@ -6346,6 +6462,7 @@ function pressKey(name) {
     const entry = KEY_HANDLERS[name];
     const layer =
         (state.mode && entry.MODE) ||
+        (state.formatPending && entry.PLACES) ||
         (state.kPrefix && entry.K) ||
         entry[settings.calcMode] ||
         entry;
@@ -6421,8 +6538,9 @@ function onKeyClick(name, physicalShift = false) {
     if (physicalShift && name !== "shift" && !state.error) {
         setShift(true);
     }
-    // Kin/Kout wait for one key. Remember which was waiting so a key that
-    // has just set one again doesn't clear it.
+    // MODE 7/8 and Kin/Kout each wait for one key. Remember which
+    // were waiting so a key that has just set one again doesn't clear it.
+    const formatWaiting = state.formatPending;
     const kWaiting = state.kPrefix;
     try {
         pressKey(name);
@@ -6445,6 +6563,9 @@ function onKeyClick(name, physicalShift = false) {
         state.hyp = false;
         if (state.kPrefix === kWaiting) {
             state.kPrefix = null;
+        }
+        if (formatWaiting) {
+            state.formatPending = null;
         }
     }
     render();
