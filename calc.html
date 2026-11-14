@@ -3934,6 +3934,40 @@ function formatFix(d, places) {
     return formatValue(d);
 }
 
+// SCI n (MODE 8 n): always exponent form with n significant digits, the
+// exponent shown even when it is 00. The zero after power-on or AC is drawn
+// as a plain "0." elsewhere (renderDigits). A value that would round up to
+// 1E100 is cut instead.
+function formatSci(d, n) {
+    let digits = d.digits.padEnd(n, "0");
+    let exp = d.exp;
+    if (decIsZero(d)) {
+        digits = "0".repeat(n);
+        exp = 0;
+    } else if (digits.length > n) {
+        let r = BigInt(digits.slice(0, n));
+        if (digits[n] >= "5") {
+            r += 1n;
+        }
+        let s = r.toString();
+        if (s.length > n) {
+            // 9.96 -> 10
+            if (exp + 1 > MAX_EXP) {
+                s = digits.slice(0, n);
+            } else {
+                exp += 1;
+                s = s.slice(0, n);
+            }
+        }
+        digits = s;
+    }
+    const e = `${exp < 0 ? "-" : ""}${String(Math.abs(exp)).padStart(2, "0")}`;
+    return {
+        main: `${d.neg ? "-" : ""}${digits[0]}.${digits.slice(1)}`,
+        exp: e,
+    };
+}
+
 // The 12 shown digits of a non-zero value, rounded half up, without
 // trailing zeros, and the exponent after any carry.
 function displayDigits(d) {
@@ -3965,19 +3999,73 @@ function expText(e) {
     return `${e < 0 ? "-" : ""}${String(Math.abs(e)).padStart(2, "0")}`;
 }
 
-// { main, exp } for showField, exp null when not shown. Rounds to 12
-// digits. Exponent form from 1E12 up, and below 0.01. A leading "0." takes
-// a cell.
+// The digits an ENG readout shows: the 12 display digits, or exactly sig
+// digits in SCI.
+function engDigits(d, sig = null) {
+    if (sig === null) {
+        return displayDigits(d);
+    }
+    const f = formatSci(d, sig);
+    return { digits: f.main.replace(/[-.]/g, ""), exp: Number(f.exp) };
+}
+
+// The exponent ENG shows: a multiple of 3 leaving 1 to 999.99... before the
+// point (56088 -> 56.088 E03). SHIFT ENG is one step higher (74.88 -> 0.07488
+// E03). Taken from the shown digits, so 999.9999999999999 counts as 1000.
+function engExponent(d, shifted, sig = null) {
+    if (decIsZero(d)) {
+        return 0;
+    }
+    const e = Math.floor(engDigits(d, sig).exp / 3) * 3;
+    return shifted ? e + 3 : e;
+}
+
+// Can the value be shown with exponent e: in range, the integer part fits,
+// and a significant digit is left after the zeros of a leading "0.".
+function engFits(d, e, sig = null) {
+    if (Math.abs(e) > MAX_EXP) {
+        return false;
+    }
+    if (decIsZero(d)) {
+        return e === 0;
+    }
+    const intLen = engDigits(d, sig).exp - e + 1;
+    return intLen <= DISPLAY_DIGITS && -intLen <= DISPLAY_DIGITS - 2;
+}
+
+// The value with exponent e (ENG). As in NORM 1, a leading "0." and its
+// zeros take cells, and digits that don't fit are cut.
+function formatEng(d, e, sig = null) {
+    const sign = d.neg ? "-" : "";
+    const { digits, exp } = decIsZero(d)
+        ? { digits: "0".repeat(sig ?? 1), exp: 0 }
+        : engDigits(d, sig);
+    const trim = (t) => (sig === null ? t.replace(/0+$/, "") : t);
+    const intLen = exp - e + 1;
+    if (intLen >= 1) {
+        const ip = digits.slice(0, intLen).padEnd(intLen, "0");
+        return {
+            main: `${sign}${ip}.${digits.slice(intLen)}`,
+            exp: expText(e),
+        };
+    }
+    const fp = trim(("0".repeat(-intLen) + digits).slice(0, DISPLAY_DIGITS - 1));
+    return { main: `${sign}0.${fp}`, exp: expText(e) };
+}
+
+// NORM 1 / NORM 2: { main, exp } for showField, exp null when not shown.
+// Rounds to 12 digits. Exponent form from 1E12 up, and below 0.01 (NORM 1)
+// or 1E-11 (NORM 2). A leading "0." takes a cell.
 // Real unit: digits that don't fit are cut, not rounded, so 2 / 3 shows
 // 0.66666666666.
-function formatValue(d) {
+function formatValue(d, norm = 1) {
     if (decIsZero(d)) {
         return { main: "0.", exp: null };
     }
     const { digits, exp } = displayDigits(d);
     const sign = d.neg ? "-" : "";
 
-    if (exp >= DISPLAY_DIGITS || exp < -2) {
+    if (exp >= DISPLAY_DIGITS || exp < (norm === 2 ? -11 : -2)) {
         const main = `${digits[0]}.${digits.slice(1)}`;
         return { main: sign + main, exp: expText(exp) };
     }
@@ -4149,6 +4237,7 @@ function pressImproper() {
         return;
     }
     state.value = withFracView(v, v.frac.view === "improper" ? "mixed" : "improper");
+    state.engExp = null;
 }
 
 // Calculator data, power-on, AC and rendering.
@@ -4165,8 +4254,12 @@ const DEFAULT_SETTINGS = Object.freeze({
     // Real unit: only power-on resets the angle unit, not AC.
     angleUnit: "D",
     separators: true,
-    // FIX decimal places 0-9, or null.
+    // FIX decimal places 0-9 and SCI significant digits 1-12, or null. At most
+    // one of them is set.
     fix: null,
+    sci: null,
+    // NORM 1: exponent form below 0.01. NORM 2: below 1E-11.
+    norm: 1,
 });
 
 const settings = { ...DEFAULT_SETTINGS };
@@ -4195,11 +4288,14 @@ const DEFAULT_STATE = Object.freeze({
 
     // The X register. value is the finished number shown; in BASE-N it is
     // always a 32-bit integer. valueText, if set, is shown instead of
-    // formatting value (RAN# keeps "0.500"). input is the number being typed,
-    // if any (see NEW_INPUT).
+    // formatting value (RAN# keeps "0.500"), and engExp is the exponent of an
+    // ENG readout. input is the number being typed, if any (see NEW_INPUT).
     value: ZERO,
     valueText: null,
+    engExp: null,
     input: null,
+    // Still the zero of power-on, AC or C. SCI shows it as a plain "0."
+    cleared: true,
 
     stack: Object.freeze([]), // see frame
     kConst: null, // { op, value } after an operator is pressed twice
@@ -4214,7 +4310,7 @@ const DEFAULT_STATE = Object.freeze({
     error: null, // a key of ERRORS
     binBlock: 0, // binary: the 8-bit block shown, 0 = least significant
     // Keys waiting for one more key: "in" or "out" for Kin and Kout,
-    // "FIX" after MODE 7.
+    // "FIX" or "SCI" after MODE 7 / MODE 8.
     kPrefix: null,
     formatPending: null,
     // LR: the x entered with x_D,y_D, kept for the next DATA or DEL.
@@ -4263,6 +4359,7 @@ function render() {
     setLcdIcon("SD", settings.calcMode === "SD");
     ANGLE_UNITS.forEach((u) => setLcdIcon(u, u === settings.angleUnit));
     setLcdIcon("FIX", settings.fix !== null && !isBaseN());
+    setLcdIcon("SCI", settings.sci !== null && !isBaseN());
     renderDigits();
 }
 
@@ -4290,7 +4387,9 @@ function renderDigits() {
     }
     const { main, exp } = state.input
         ? inputText(state.input)
-        : valueText(state.value, state.valueText);
+        : state.cleared && settings.sci !== null
+          ? { main: "0.", exp: "" }
+          : valueText(state.value, state.valueText, state.engExp);
     showField("m", main, useSeparators(main, exp));
     showField("e", exp);
 }
@@ -4305,22 +4404,31 @@ function toggleSeparators() {
     settings.separators = !settings.separators;
 }
 
-// { main, exp } for a finished value, exp "" when not shown. FIX doesn't
-// apply to fractions or fixed texts (RAN#, deg/min/sec).
-function valueText(v, text) {
+// { main, exp } for a finished value, exp "" when not shown. FIX and SCI
+// don't apply to fractions or fixed texts (RAN#, deg/min/sec). An ENG
+// readout ignores FIX but keeps SCI's digit count.
+function valueText(v, text, engExp = null) {
     if (text) {
         return { main: text, exp: "" };
     }
     if (v.frac && v.frac.view !== "decimal") {
         return { main: `${fracText(v)}.`, exp: "" };
     }
-    const f = settings.fix !== null ? formatFix(v, settings.fix) : formatValue(v);
+    if (engExp !== null) {
+        return formatEng(v, engExp, settings.sci);
+    }
+    const f =
+        settings.sci !== null
+            ? formatSci(v, settings.sci)
+            : settings.fix !== null
+              ? formatFix(v, settings.fix)
+              : formatValue(v, settings.norm);
     return { main: f.main, exp: f.exp ?? "" };
 }
 
 // SHIFT RND (SHIFT 0) drops the guard digits: FIX keeps the value shown,
-// NORM rounds to 12 significant digits. That is 12 digits, not the cut
-// "0.666..." form, so 2 / 3 = SHIFT RND * 3 = gives 2.
+// SCI n rounds to n digits, NORM to 12 significant digits. That is 12
+// digits, not the cut "0.666..." form, so 2 / 3 = SHIFT RND * 3 = gives 2.
 // A fraction is left alone; RAN# and deg/min/sec become plain values.
 function pressRnd() {
     const v = currentValue();
@@ -4335,7 +4443,7 @@ function pressRnd() {
             return;
         }
     }
-    showValue(roundSignificant(v, DISPLAY_DIGITS));
+    showValue(roundSignificant(v, settings.sci ?? DISPLAY_DIGITS));
 }
 
 // Typed or finished, including an exponent being typed.
@@ -4357,7 +4465,9 @@ function showValue(v, text = null) {
         v = decFromInt(decToInt32(v));
     }
     state.value = v;
+    state.cleared = false;
     state.valueText = text;
+    state.engExp = null;
     state.input = null;
     state.awaitingOperand = false;
     state.parenOpened = false;
@@ -4365,15 +4475,43 @@ function showValue(v, text = null) {
 
 function setFix(places) {
     settings.fix = places;
-    // finish a typed number so it shows in the new format
+    settings.sci = null;
+    finishTypedForFormat();
+}
+
+// MODE 8 n: n significant digits, 0 meaning 12. Clears FIX.
+function setSci(n) {
+    settings.sci = n === 0 ? DISPLAY_DIGITS : n;
+    settings.fix = null;
+    finishTypedForFormat();
+}
+
+// MODE 7 / 8 n finish a typed number so it shows in the new format.
+function finishTypedForFormat() {
+    state.engExp = null; // ends an ENG readout
     if (state.input && !state.input.fracParts) {
         showValue(currentValue());
     }
 }
 
-// MODE 9 cancels FIX.
+function setFormatDigits(d) {
+    if (state.formatPending === "SCI") {
+        setSci(d);
+    } else {
+        setFix(d);
+    }
+}
+
+// MODE 9 cancels FIX or SCI. With neither set, it switches between NORM 1
+// and NORM 2.
 function setNorm() {
-    settings.fix = null;
+    state.engExp = null; // ends an ENG readout
+    if (settings.fix !== null || settings.sci !== null) {
+        settings.fix = null;
+        settings.sci = null;
+    } else {
+        settings.norm = settings.norm === 1 ? 2 : 1;
+    }
 }
 
 function setAngleUnit(unit) {
@@ -4449,6 +4587,7 @@ function startNewNumber() {
     }
     state.input = NEW_INPUT;
     state.valueText = null;
+    state.engExp = null;
     state.awaitingOperand = false;
     state.parenOpened = false;
 }
@@ -4567,7 +4706,7 @@ function expStart() {
     if (inp) {
         setInput({ exp });
     } else {
-        if (valueText(state.value, state.valueText).exp !== "") {
+        if (valueText(state.value, state.valueText, state.engExp).exp !== "") {
             return; // already in exponent form
         }
         state.input = Object.freeze({ base: state.value, baseText: state.valueText, exp });
@@ -4592,6 +4731,7 @@ function clearEntry() {
         return;
     }
     showValue(ZERO);
+    state.cleared = true;
 }
 
 // RAN#: 0.000 to 0.999, always with three decimals.
@@ -4872,6 +5012,7 @@ function enterBaseN() {
     Object.assign(state, {
         value: decFromInt(n),
         valueText: null,
+        engExp: null,
         input: null,
         binBlock: 0,
         awaitingOperand: false,
@@ -5904,6 +6045,19 @@ function pressToDms() {
     }
 }
 
+// ENG and SHIFT ENG show the number with an exponent that is a multiple of
+// 3 (state.engExp). It is display only: the value keeps its 14 digits.
+function pressEng(shifted) {
+    let v = currentValue();
+    if (v.frac) {
+        v = Object.freeze({ neg: v.neg, digits: v.digits, exp: v.exp });
+    }
+    const sig = settings.sci;
+    const e = engExponent(v, shifted, sig);
+    showValue(v);
+    state.engExp = engFits(v, e, sig) ? e : engExponent(v, false, sig);
+}
+
 // Powers and roots, two-operand operations (OPERATORS)
 
 // A whole number with trailing zeros is even.
@@ -6221,7 +6375,7 @@ function toggleMode() {
     setModePending(!state.mode);
 }
 
-// MODE + digit. 7 waits for one more digit, the places.
+// MODE + digit. 7 and 8 wait for one more digit, the places.
 const MODE_COMMANDS = {
     0: () => {
         settings.calcMode = "COMP";
@@ -6235,15 +6389,14 @@ const MODE_COMMANDS = {
     7: () => {
         state.formatPending = "FIX";
     },
+    8: () => {
+        state.formatPending = "SCI";
+    },
     9: setNorm,
 };
 
 function runModeCommand(d) {
     setModePending(false);
-    if (!MODE_COMMANDS[d]) {
-        consolePrint(`MODE ${d} is not implemented yet.`);
-        return;
-    }
     if (d !== 1) {
         exitBaseN();
     }
@@ -6295,7 +6448,7 @@ function digitKey(d) {
         BASEN: noShift(() => bnAddDigit(d)),
         MODE: { n: () => runModeCommand(d) },
         K: noShift(() => kCommand(d)),
-        PLACES: noShift(() => setFix(d)),
+        PLACES: noShift(() => setFormatDigits(d)),
         ...(d >= 1
             ? {
                   LR: { n: () => typeDigit(d), s: statResultKey(d, "LR") },
@@ -6316,8 +6469,10 @@ const KEY_HANDLERS = {
     "shift": { n: toggleShift, s: toggleShift },
     "kin": noShift(() => setKPrefix("in")),
     "kout": noShift(() => setKPrefix("out")),
-    // DEC, BIN in BASE-N
+    // ENG, SHIFT ENG; DEC, BIN
     "eng": {
+        n: () => pressEng(false),
+        s: () => pressEng(true),
         BASEN: { n: () => setBase("d"), s: () => setBase("b") },
     },
     // CONST; HEX, OCT
@@ -6549,6 +6704,9 @@ function onKeyClick(name, physicalShift = false) {
             throw e;
         }
         state.error = e.kind;
+    }
+    if (state.input) {
+        state.cleared = false;
     }
     const prefix = isPrefixKey(name);
     if (name !== "const" && !prefix) {
