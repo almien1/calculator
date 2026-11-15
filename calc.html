@@ -4205,7 +4205,8 @@ function fracText(v) {
 }
 
 // a b/c: adds a fraction mark while typing. On a fraction it switches
-// between the fraction and its decimal. Does nothing on a decimal.
+// between the fraction and its decimal; on an ENG readout it goes back to
+// the normal display. Does nothing on a decimal.
 function pressFrac() {
     const inp = state.input;
     if (inp) {
@@ -4218,6 +4219,10 @@ function pressFrac() {
             return;
         }
         setInput({ fracParts: Object.freeze([...parts, inp.mant]), mant: "" });
+        return;
+    }
+    if (state.engExp !== null) {
+        state.engExp = null;
         return;
     }
     const v = state.value;
@@ -4313,6 +4318,12 @@ const DEFAULT_STATE = Object.freeze({
     // "FIX" or "SCI" after MODE 7 / MODE 8.
     kPrefix: null,
     formatPending: null,
+    // x<->y with nothing pending swaps with swapY (see swapXY).
+    swapY: ZERO,
+    onlyAdds: true,
+    // After "a * b %": { base: a, value }, so + or - straight after gives the
+    // add-on or discount.
+    percentAddOn: null,
     // LR: the x entered with x_D,y_D, kept for the next DATA or DEL.
     lrX: null,
 });
@@ -4588,6 +4599,9 @@ function startNewNumber() {
     state.input = NEW_INPUT;
     state.valueText = null;
     state.engExp = null;
+    if (!state.stack.length) {
+        state.swapY = ZERO; // a new calculation
+    }
     state.awaitingOperand = false;
     state.parenOpened = false;
 }
@@ -4741,7 +4755,7 @@ function randomNumber() {
     showValue(decFromText(false, text), text);
 }
 
-// Expression stack: operators with precedence, brackets and =.
+// Expression stack: operators with precedence, brackets, =, % and x<->y.
 // As in the manual (p. 8), there are six registers. Each holds up to three
 // open brackets and then one pending operation, like "((( 5 +", so brackets
 // nest 18 deep. The displayed number is not on the stack.
@@ -4824,6 +4838,7 @@ function collapse(st, x, minPrec) {
             break;
         }
         x = applyOp(top.value, top.op, x);
+        state.onlyAdds = false; // see swapXY
         st.pop();
         if (top.parens > 0) {
             st.push(frame(top.parens));
@@ -4866,6 +4881,10 @@ function closeParen(st, x) {
 // Real unit: a second operator straight after the first replaces it with
 // its own precedence, not the first one's as the manual (p. 10) says.
 function pressOperator(op) {
+    if (state.percentAddOn && (op === "+" || op === "-")) {
+        percentAddOnOrDiscount(op);
+        return;
+    }
     const st = [...state.stack];
     const top = st[st.length - 1];
     if (state.awaitingOperand && top && top.op === op && op in K_CONSTANT_OPS) {
@@ -4880,6 +4899,8 @@ function pressOperator(op) {
             st.push(frame(top.parens));
         }
         x = top.value;
+    } else if (!st.length) {
+        state.onlyAdds = true;
     }
     const prec = OPERATORS[op].prec;
     x = settleValue(collapse(st, x, prec));
@@ -4919,6 +4940,9 @@ function applyKConstant(x) {
 // The display is dropped and shows "C01".."C18" until a number is entered.
 function pressLParen() {
     const st = [...state.stack];
+    if (!st.length) {
+        state.onlyAdds = true;
+    }
     const top = st[st.length - 1];
     if (top && top.op === null && top.parens < MAX_PARENS_PER_LEVEL) {
         st[st.length - 1] = frame(top.parens + 1);
@@ -4944,12 +4968,111 @@ function pressRParen() {
 // it came from, and stays set. M+ comes through here too.
 function pressEquals() {
     const st = [...state.stack];
+    const ops = st.filter((f) => f.op !== null);
+    const single = state.onlyAdds && ops.length === 1 && ops[0].op === "+";
     let x = applyKConstant(takeOperand(st));
     while (st.length) {
         x = closeParen(st, x);
     }
     state.stack = [];
     showValue(settleValue(x));
+    if (ops.length) {
+        state.swapY = single ? ops[0].value : ZERO;
+    }
+}
+
+// x<->y (SHIFT sqrt) swaps the display with the left operand of the top
+// pending operation. With nothing pending it swaps with state.swapY: after
+// "=" that is a if the calculation was a lone "a + b", else 0, and it is 0
+// after AC or a new number.
+// Real unit: that rule is only fitted to measurements; how the chip really
+// decides is unknown.
+function swapXY() {
+    const st = [...state.stack];
+    const top = st[st.length - 1];
+    if (!top || top.op === null) {
+        const y = state.swapY;
+        state.swapY = currentValue();
+        showValue(y);
+        return;
+    }
+    st[st.length - 1] = frame(top.parens, currentValue(), top.op, top.prec);
+    state.stack = st;
+    showValue(top.value);
+}
+
+const HUNDRED = decFromInt(100);
+
+// a op b in percent form, cut to 14 digits at each step, always a decimal:
+//   a * b / 100, a / b * 100, (a + b) / b * 100, (a - b) / b * 100
+function percentOf(a, op, b) {
+    [a, b] = [decimalOnly(a), decimalOnly(b)];
+    if (op === "*") {
+        return decDiv(decMul(a, b), HUNDRED);
+    }
+    if (op === "/") {
+        return decMul(decDiv(a, b), HUNDRED);
+    }
+    return decMul(decDiv(OPERATORS[op].fn(a, b), b), HUNDRED);
+}
+
+function decimalOnly(v) {
+    return v.frac ? Object.freeze({ neg: v.neg, digits: v.digits, exp: v.exp }) : v;
+}
+
+const PERCENT_OPS = { "+": true, "-": true, "*": true, "/": true };
+
+// % (SHIFT =) works out everything like "=", except that the bottom
+// operation of the stack is done in percent form, with everything above it
+// as b. With nothing pending a K constant of + - * / is used: (display, K),
+// or (K, display) for *. Otherwise % is just "=".
+// After a lone "a * b %", a + or - straight away gives the add-on or
+// discount (2500 * 15 % + = 2875).
+// Real unit: not after the K form, where + is a plain +.
+function pressPercent() {
+    if (isBaseN()) {
+        return;
+    }
+    const st = [...state.stack];
+    const ops = st.filter((f) => f.op !== null);
+    const k = state.kConst;
+    let x = currentValue(); // "50 * %" = 25
+    let a, op, b;
+    if (ops.length) {
+        const last = ops[0]; // worked out last
+        if (!(last.op in PERCENT_OPS)) {
+            pressEquals();
+            return;
+        }
+        x = applyKConstant(x);
+        // the rest as "=" would
+        for (let i = st.length - 1; st[i] !== last; i--) {
+            if (st[i].op !== null) {
+                x = applyOp(st[i].value, st[i].op, x);
+            }
+        }
+        [a, op, b] = [last.value, last.op, x];
+    } else if (k && k.op in PERCENT_OPS) {
+        [a, op, b] = k.op === "*" ? [k.value, k.op, x] : [x, k.op, k.value];
+    } else {
+        pressEquals();
+        return;
+    }
+    const alone = ops.length === 1;
+    x = percentOf(a, op, b);
+    state.stack = [];
+    showValue(settleValue(x));
+    state.percentAddOn =
+        alone && op === "*"
+            ? Object.freeze({ base: a, value: state.value })
+            : null;
+}
+
+// The add-on: a +/- the % result, with nothing left pending.
+function percentAddOnOrDiscount(op) {
+    const { base, value } = state.percentAddOn;
+    state.percentAddOn = null;
+    showValue(settleValue(applyOp(base, op, value)));
 }
 
 // BASE-N mode. letter is shown in the last exponent digit, width is the
@@ -6047,15 +6170,21 @@ function pressToDms() {
 
 // ENG and SHIFT ENG show the number with an exponent that is a multiple of
 // 3 (state.engExp). It is display only: the value keeps its 14 digits.
+// Pressed again on an ENG readout they step the exponent down or up by 3
+// for as long as it fits.
+// Real unit: a fraction becomes a plain decimal, so 1/3 ENG + 1/3 = gives
+// 0.66666666666, not 2/3.
 function pressEng(shifted) {
     let v = currentValue();
+    const prev = state.input ? null : state.engExp;
     if (v.frac) {
         v = Object.freeze({ neg: v.neg, digits: v.digits, exp: v.exp });
     }
     const sig = settings.sci;
-    const e = engExponent(v, shifted, sig);
+    const e = prev === null ? engExponent(v, shifted, sig) : prev + (shifted ? 3 : -3);
+    const exp = engFits(v, e, sig) ? e : (prev ?? engExponent(v, false, sig));
     showValue(v);
-    state.engExp = engFits(v, e, sig) ? e : engExponent(v, false, sig);
+    state.engExp = exp;
 }
 
 // Powers and roots, two-operand operations (OPERATORS)
@@ -6490,7 +6619,8 @@ const KEY_HANDLERS = {
     },
     "sqrt": {
         n: () => applyFunction(squareRoot),
-        BASEN: { n: () => pressOperator("and") },
+        s: swapXY,
+        BASEN: { n: () => pressOperator("and"), s: swapXY },
     },
     "sq": {
         n: () => applyFunction(square),
@@ -6603,7 +6733,7 @@ const KEY_HANDLERS = {
         n: () => pressOperator("-"),
         BASEN: { n: () => pressOperator("-"), s: null },
     },
-    "eq": { n: pressEquals },
+    "eq": { n: pressEquals, s: pressPercent },
     // M+, M-; DATA, DEL in LR and SD
     "mplus": {
         n: memoryAdd,
@@ -6693,9 +6823,10 @@ function onKeyClick(name, physicalShift = false) {
     if (physicalShift && name !== "shift" && !state.error) {
         setShift(true);
     }
-    // MODE 7/8 and Kin/Kout each wait for one key. Remember which
+    // MODE 7/8, %, Kin/Kout and x<->K each wait for one key. Remember which
     // were waiting so a key that has just set one again doesn't clear it.
     const formatWaiting = state.formatPending;
+    const addOn = state.percentAddOn;
     const kWaiting = state.kPrefix;
     try {
         pressKey(name);
@@ -6724,6 +6855,9 @@ function onKeyClick(name, physicalShift = false) {
         }
         if (formatWaiting) {
             state.formatPending = null;
+        }
+        if (state.percentAddOn === addOn) {
+            state.percentAddOn = null;
         }
     }
     render();
