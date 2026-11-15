@@ -4314,7 +4314,7 @@ const DEFAULT_STATE = Object.freeze({
     dmsValue: ZERO,
     error: null, // a key of ERRORS
     binBlock: 0, // binary: the 8-bit block shown, 0 = least significant
-    // Keys waiting for one more key: "in" or "out" for Kin and Kout,
+    // Keys waiting for one more key: "in", "out", "in+" ... for Kin and Kout,
     // "FIX" or "SCI" after MODE 7 / MODE 8.
     kPrefix: null,
     formatPending: null,
@@ -6313,13 +6313,16 @@ function combinations(n, r) {
 // and DEL subtracts, and the results use the manual's formulas, each step
 // cut to 14 digits as usual. That reproduces the manual's read-outs.
 
-// Kin and Kout wait for a memory number in state.kPrefix.
+// Kin, Kout, x<->K (SHIFT x^2) and Kin + - * / wait for a memory number in
+// state.kPrefix.
 function setKPrefix(which) {
     state.kPrefix = which;
 }
 
 // The digit after the prefix. Kin k stores the display in Kk and Kout k
-// recalls it; neither finishes a pending sum. 0 and 7-9 do nothing.
+// recalls it; neither finishes a pending sum. x<->K k swaps the display
+// with Kk. Kin + k makes Kk = Kk + x, and so on for - * /; an error leaves
+// Kk as it was. 0 and 7-9 do nothing.
 function kCommand(d) {
     if (d < 1 || d > K_COUNT) {
         return;
@@ -6328,6 +6331,14 @@ function kCommand(d) {
     if (p === "in") {
         setK(d, currentValue());
         finishNumber();
+    } else if (p.startsWith("in")) {
+        setK(d, applyOp(memories.K[d], p.slice(2), currentValue()));
+        finishNumber();
+    } else if (p === "swap") {
+        const x = currentValue();
+        // Before changing K: in BASE-N this may throw.
+        showValue(memories.K[d]);
+        setK(d, x);
     } else {
         showValue(memories.K[d]);
     }
@@ -6624,7 +6635,8 @@ const KEY_HANDLERS = {
     },
     "sq": {
         n: () => applyFunction(square),
-        BASEN: { n: () => pressOperator("or") },
+        s: () => setKPrefix("swap"),
+        BASEN: { n: () => pressOperator("or"), s: () => setKPrefix("swap") },
     },
     "log": {
         n: () => applyFunction(commonLog),
@@ -6743,8 +6755,15 @@ const KEY_HANDLERS = {
     },
 };
 
+// Kin + - * / then a digit 1-6 (manual p. 36).
+const KIN_OPERATORS = { "add": "+", "sub": "-", "mul": "*", "div": "/" };
+
 function pressKey(name) {
     const entry = KEY_HANDLERS[name];
+    if (state.kPrefix === "in" && name in KIN_OPERATORS) {
+        setKPrefix(`in${KIN_OPERATORS[name]}`);
+        return;
+    }
     const layer =
         (state.mode && entry.MODE) ||
         (state.formatPending && entry.PLACES) ||
