@@ -5503,13 +5503,17 @@ let constNoticeShown = false;
 
 // "The speed of light is still 299792458 m/s", plus "; note" if there is
 // one, the first time each constant is shown. "still" means it is the
-// manual's value. The first line printed in a page load comes after a
-// notice.
+// manual's value. Such a constant with no note isn't news, so it doesn't
+// open the console; it waits until a recall with the console open. The
+// first line printed in a page load comes after a notice.
 function announceConstant(n) {
     if (constantsAnnounced.has(n)) {
         return;
     }
     const [, , , manual, , value, note, name, unit] = CONSTANTS[n - 1];
+    if (value === manual && !note && !consoleOpen) {
+        return;
+    }
     constantsAnnounced.add(n);
     if (!constNoticeShown) {
         constNoticeShown = true;
@@ -6901,10 +6905,6 @@ function pressKey(name) {
     const action = state.shift ? layer.s : layer.n;
     if (action) {
         action();
-    } else if (action === undefined && layer === entry) {
-        consolePrint(
-            `${state.shift ? "SHIFT " : ""}${name} is not implemented yet.`,
-        );
     }
 }
 
@@ -7013,13 +7013,11 @@ function onKeyClick(name, physicalShift = false) {
 
 document.querySelectorAll("#calc .key").forEach((el) => {
     const name = el.id.replace(/^key-/, "");
-    el.addEventListener("click", (ev) => {
-        if (!KEY_HANDLERS[name]) {
-            consolePrint(`Key ${name} is not implemented yet.`);
-            return;
-        }
-        onKeyClick(name, ev.shiftKey);
-    });
+    if (!KEY_HANDLERS[name]) {
+        console.warn(`No handler for key "${name}"`);
+        return;
+    }
+    el.addEventListener("click", (ev) => onKeyClick(name, ev.shiftKey));
 });
 
 powerOn();
