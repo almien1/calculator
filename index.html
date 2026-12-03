@@ -3559,7 +3559,6 @@
 const CONSOLE_MAX_LINES = 500;
 const consoleEl = document.getElementById("console");
 const consoleOut = document.getElementById("console-out");
-// The year on a Wikimedia Commons photo of the fx-992VB; not checked.
 const CONSOLE_WELCOME = "WELCOME TO 1994.";
 let consoleOpen = false;
 let consoleWelcomed = false;
@@ -5303,6 +5302,7 @@ function prevBinBlock() {
 // ---------------------------------------------------------------------------
 
 const CONSTANTS = [
+    // number, symbol,      name,                                manual value,        unit,         current value,         note,                                                    name (for the console),                                        unit (for the console)
     [1,   "°",              "degree (angle)",                    "0.01745329251",     "rad",        "0.017453292519943",   "",                                                      "degree (angle)",                                              "rad"],
     [2,   "′",              "minute (angle)",                    "2.90888208666e-4",  "rad",        "2.90888208666e-4",    "",                                                      "minute (angle)",                                              "rad"],
     [3,   "″",              "second (angle)",                    "4.8481368111e-6",   "rad",        "4.8481368111e-6",     "",                                                      "second (angle)",                                              "rad"],
